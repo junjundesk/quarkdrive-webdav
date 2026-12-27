@@ -38,6 +38,12 @@
   .msg.ok { display: block; background: #dcfce7; color: #166534; }
   .msg.err { display: block; background: #fee2e2; color: #991b1b; }
   .empty { color: #9ca3af; font-size: 13px; padding: 8px 0; }
+  .url-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; margin-bottom: 8px; cursor: pointer; transition: background .15s; }
+  .url-item:hover { background: #eff6ff; border-color: #bfdbfe; }
+  .url-item .u { font-family: monospace; font-size: 14px; color: #1d4ed8; word-break: break-all; flex: 1; }
+  .url-item .cp { font-size: 12px; color: #6b7280; white-space: nowrap; }
+  .url-item.copied .cp { color: #16a34a; }
+  .url-item .tag { margin-left: 0; }
 </style>
 </head>
 <body>
@@ -46,6 +52,12 @@
   <div class="sub">母账号（夸克网盘 Cookie）→ 子账号（WebDAV 用户名 / 密码 / 目录 / 权限）</div>
 
   <div id="msg" class="msg"></div>
+
+  <div class="card" id="conn-card">
+    <b style="font-size:15px">WebDAV 地址</b>
+    <div class="sub" style="margin:6px 0 10px">点击任意一行即可复制地址；子账号用各自的用户名/密码连接</div>
+    <div id="conn-urls"></div>
+  </div>
 
   <div class="card">
     <div class="row">
@@ -72,7 +84,57 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+const WEBDAV_URLS = /*__WEBDAV_URLS__*/[];
 let state = null;
+
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text);
+  }
+  return new Promise((resolve, reject) => {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); resolve(); } catch (e) { reject(e); }
+    document.body.removeChild(ta);
+  });
+}
+
+function renderConnUrls() {
+  const box = $('conn-urls');
+  if (!WEBDAV_URLS.length) {
+    box.innerHTML = '<div class="empty">未配置对外地址（启动时传 --public-url 或设置 PUBLIC_URL）</div>';
+    return;
+  }
+  box.innerHTML = WEBDAV_URLS.map(u =>
+    `<div class="url-item" onclick="copyUrl(this, '${esc(u)}')" title="点击复制">
+       <span class="u">${esc(u)}</span>
+       <span class="cp">点击复制</span>
+     </div>`).join('');
+}
+
+function copyUrl(el, text) {
+  copyText(text).then(() => {
+    el.classList.add('copied');
+    el.querySelector('.cp').textContent = '已复制 ✓';
+    msg('已复制：' + text, true);
+    setTimeout(() => {
+      el.classList.remove('copied');
+      el.querySelector('.cp').textContent = '点击复制';
+    }, 1500);
+  }).catch(() => msg('复制失败，请手动选择地址复制', false));
+}
+
+function copyConn(user) {
+  const base = WEBDAV_URLS[0] || location.origin;
+  const text = `WebDAV 地址：${base}
+用户名：${user}`;
+  copyText(text).then(() => msg('已复制连接信息：' + user, true))
+    .catch(() => msg('复制失败', false));
+}
 
 function msg(text, ok) {
   const el = $('msg');
@@ -125,6 +187,7 @@ function render() {
         <td><span class="tag ${c.permission === 'readonly' ? 'ro' : 'rw'}">${c.permission === 'readonly' ? '只读' : '读写'}</span></td>
         <td><span class="tag ${c.enabled ? 'on' : 'off'}">${c.enabled ? '启用' : '禁用'}</span></td>
         <td style="white-space:nowrap">
+          <button class="small" onclick="copyConn('${esc(c.username)}')">复制连接</button>
           <button class="small ghost" onclick="toggleChild('${c.id}', ${c.enabled})">${c.enabled ? '禁用' : '启用'}</button>
           <button class="small ghost" onclick="flipPerm('${c.id}', '${c.permission}')">切只读/读写</button>
           <button class="small ghost" onclick="resetChildPw('${c.id}')">改密</button>
@@ -231,6 +294,7 @@ async function delChild(id, name) {
   catch (e) { msg('删除失败：' + e.message, false); }
 }
 
+renderConnUrls();
 $('key').value = localStorage.getItem('adminKey') || '';
 if ($('key').value) load();
 </script>

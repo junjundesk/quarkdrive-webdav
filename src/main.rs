@@ -61,6 +61,9 @@ struct Opt {
     /// 管理端 Bearer 密钥（STATE_FILE 模式必填，可用 openssl rand -hex 24 生成）
     #[arg(long, env = "ADMIN_KEY")]
     admin_key: Option<String>,
+    /// 显示在管理面板上的 WebDAV 对外地址，多个用英文逗号分隔
+    #[arg(long, env = "PUBLIC_URL", default_value = "")]
+    public_url: String,
     /// Automatically generate index.html
     #[arg(short = 'I', long)]
     auto_index: bool,
@@ -216,6 +219,12 @@ async fn main() -> anyhow::Result<()> {
             bind: opt.admin_addr.clone(),
             key: admin_key,
             registry: registry.clone(),
+            public_urls: opt
+                .public_url
+                .split(',')
+                .map(|u| u.trim().trim_end_matches('/').to_string())
+                .filter(|u| !u.is_empty())
+                .collect(),
         };
         tokio::spawn(async move {
             if let Err(e) = admin.serve().await {

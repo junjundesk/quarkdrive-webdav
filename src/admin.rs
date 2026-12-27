@@ -25,6 +25,8 @@ pub struct AdminServer {
     pub bind: String,
     pub key: String,
     pub registry: Arc<AccountRegistry>,
+    /// 显示在管理面板上的 WebDAV 对外地址（用于点击复制）
+    pub public_urls: Vec<String>,
 }
 
 impl AdminServer {
@@ -56,10 +58,15 @@ impl AdminServer {
         // 管理面板页面（静态 HTML，不需要密钥；页面里的 API 调用需要密钥）
         let path0 = req.uri().path().to_string();
         if req.method() == Method::GET && (path0 == "/" || path0 == "/index.html") {
+            // 把对外地址注入页面（JSON 数组，转义后写入 script 占位符）
+            let urls_json = serde_json::to_string(&self.public_urls)
+                .unwrap_or_else(|_| "[]".to_string())
+                .replace('<', "\\u003c");
+            let html = ADMIN_UI_HTML.replace("/*__WEBDAV_URLS__*/[]", &urls_json);
             return Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "text/html; charset=utf-8")
-                .body(Full::new(Bytes::from(ADMIN_UI_HTML)))
+                .body(Full::new(Bytes::from(html)))
                 .unwrap();
         }
         // 鉴权
