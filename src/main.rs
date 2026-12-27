@@ -2,21 +2,19 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::{Arc};
 use std::time::Duration;
-use anyhow::bail;
+use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
-use dashmap::DashMap;
-use dav_server::{memls::MemLs, DavHandler};
 #[cfg(unix)]
 use futures_util::stream::StreamExt;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
 #[cfg(unix)]
 use {signal_hook::consts::signal::*, signal_hook_tokio::Signals};
 
 use cache::Cache;
-use drive::*;
-use vfs::QuarkDriveFileSystem;
-use webdav::{UserRuntime, WebDavServer};
+use webdav::{AuthBackend, UserRuntime, WebDavServer};
+use accounts::{AccountRegistry, RuntimeFactory};
+use admin::AdminServer;
 
 mod cache;
 mod prefetch;
@@ -24,6 +22,8 @@ mod drive;
 mod vfs;
 mod webdav;
 mod users;
+mod accounts;
+mod admin;
 use tokio::time::interval;
 
 #[derive(Parser, Debug)]
@@ -51,6 +51,16 @@ struct Opt {
     /// 指定后忽略 QUARK_COOKIE / WEBDAV_AUTH_USER / WEBDAV_AUTH_PASSWORD / WEBDAV_ROOT
     #[arg(long, env = "USERS_CONFIG")]
     users_config: Option<PathBuf>,
+    /// 分发系统状态文件（JSON）：管理员 → 母账号（Cookie）→ 子账号（用户名/密码/目录/权限）。
+    /// 指定后启用分发模式：WebDAV 只接受子账号登录，管理通过 --admin-addr 上的 REST API 进行
+    #[arg(long, env = "STATE_FILE")]
+    state_file: Option<PathBuf>,
+    /// 管理端 HTTP API 监听地址（仅 STATE_FILE 模式生效）
+    #[arg(long, env = "ADMIN_ADDR", default_value = "127.0.0.1:8081")]
+    admin_addr: String,
+    /// 管理端 Bearer 密钥（STATE_FILE 模式必填，可用 openssl rand -hex 24 生成）
+    #[arg(long, env = "ADMIN_KEY")]
+    admin_key: Option<String>,
     /// Automatically generate index.html
     #[arg(short = 'I', long)]
     auto_index: bool,
@@ -173,20 +183,67 @@ async fn main() -> anyhow::Result<()> {
         _ => bail!("tls-cert and tls-key must be specified together."),
     };
 
-    // 多账号模式：每个用户一份 QuarkDrive + FileSystem + DavHandler
-    // 单账号模式：沿用原有 --quark-cookie / --auth-user / --auth-password / --root 参数
-    let mut runtimes: Vec<UserRuntime> = Vec::new();
-    let mut caches: Vec<Arc<Cache>> = Vec::new();
-    let auth_required: bool;
+    // 构建全局运行时工厂（供多账号 / 分发系统共用）
+    let factory = RuntimeFactory {
+        cache_size: opt.cache_size,
+        cache_ttl: opt.cache_ttl,
+        no_trash: opt.no_trash,
+        force_read_only: opt.read_only,
+        upload_buffer_size: opt.upload_buffer_size,
+        skip_upload_same_size: opt.skip_upload_same_size,
+        prefer_http_download: opt.prefer_http_download,
+        upload_wait_timeout: opt.upload_wait_timeout,
+        chunk_cache_mb: opt.chunk_cache_mb,
+        read_buffer_size: opt.read_buffer_size,
+        auto_index: opt.auto_index,
+        redirect: opt.redirect,
+        strip_prefix: opt.strip_prefix.clone(),
+    };
 
-    if let Some(cfg_path) = opt.users_config.clone() {
+    let mut caches: Vec<Arc<Cache>> = Vec::new();
+    let backend: AuthBackend;
+
+    if let Some(state_path) = opt.state_file.clone() {
+        // ===== 分发系统模式：管理员 / 母账号 / 子账号 =====
+        let admin_key = opt
+            .admin_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+            .context("STATE_FILE 模式下必须设置 --admin-key 或环境变量 ADMIN_KEY")?;
+        let registry = AccountRegistry::load(state_path.clone(), factory)?;
+        info!(state = %state_path.display(), "分发系统模式已启用");
+        let admin = AdminServer {
+            bind: opt.admin_addr.clone(),
+            key: admin_key,
+            registry: registry.clone(),
+        };
+        tokio::spawn(async move {
+            if let Err(e) = admin.serve().await {
+                error!(error = %e, "admin server exited");
+            }
+        });
+        // 周期性清理注册表内所有运行时的目录缓存
+        {
+            let reg = registry.clone();
+            let secs = opt.refresh_cache_secs_interval;
+            tokio::spawn(async move {
+                let mut ticker = interval(Duration::from_secs(secs.max(1)));
+                loop {
+                    ticker.tick().await;
+                    reg.invalidate_all_caches();
+                }
+            });
+        }
+        backend = AuthBackend::Registry(registry);
+    } else if let Some(cfg_path) = opt.users_config.clone() {
+        // ===== 静态多账号模式 =====
         let cfg = users::load_users_config(&cfg_path)?;
         info!(users = cfg.users.len(), path = %cfg_path.display(), "多账号模式已启用");
+        let mut runtimes: Vec<UserRuntime> = Vec::new();
         for u in &cfg.users {
             let cookie_str = u.resolve_cookie()?;
             let read_only = opt.read_only || u.read_only;
-            let (fs, handler) =
-                build_user_runtime(&opt, &cookie_str, u.root.clone(), read_only)?;
+            let (fs, handler) = factory.build(&cookie_str, u.root.clone(), read_only)?;
             info!(
                 username = %u.username,
                 root = %u.root,
@@ -201,8 +258,12 @@ async fn main() -> anyhow::Result<()> {
                 fs,
             });
         }
-        auth_required = true;
+        backend = AuthBackend::Static {
+            users: Arc::new(runtimes),
+            auth_required: true,
+        };
     } else {
+        // ===== 单账号模式（向后兼容）=====
         let auth_user = opt.auth_user.clone();
         let auth_password = opt.auth_password.clone();
         if (auth_user.is_some() && auth_password.is_none())
@@ -211,19 +272,20 @@ async fn main() -> anyhow::Result<()> {
             bail!("auth-user and auth-password must be specified together.");
         }
         let cookie_str = opt.quark_cookie.clone().unwrap_or_else(|| {
-            panic!("QUARK_COOKIE must be specified. Please set it in the environment or use --quark-cookie option, or use --users-config for multi-account mode.");
+            panic!("QUARK_COOKIE must be specified. Please set it in the environment or use --quark-cookie option, or use --users-config / --state-file.");
         });
-        let (fs, handler) =
-            build_user_runtime(&opt, &cookie_str, opt.root.clone(), opt.read_only)?;
+        let (fs, handler) = factory.build(&cookie_str, opt.root.clone(), opt.read_only)?;
         caches.push(Arc::new(fs.dir_cache.clone()));
         let need_auth = auth_user.is_some() && auth_password.is_some();
-        runtimes.push(UserRuntime {
-            username: auth_user.unwrap_or_default(),
-            password: auth_password.unwrap_or_default(),
-            handler,
-            fs,
-        });
-        auth_required = need_auth;
+        backend = AuthBackend::Static {
+            users: Arc::new(vec![UserRuntime {
+                username: auth_user.unwrap_or_default(),
+                password: auth_password.unwrap_or_default(),
+                handler,
+                fs,
+            }]),
+            auth_required: need_auth,
+        };
     }
 
     for c in &caches {
@@ -238,8 +300,7 @@ async fn main() -> anyhow::Result<()> {
     let server = WebDavServer {
         host: opt.host.clone(),
         port: opt.port,
-        users: Arc::new(runtimes),
-        auth_required,
+        backend,
         tls_config,
         strip_prefix: opt.strip_prefix.clone(),
     };
@@ -250,7 +311,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let signals = Signals::new([SIGHUP])?;
         let handle = signals.handle();
-        let signals_task = tokio::spawn(handle_signals(signals, caches));
+        let signals_task = tokio::spawn(handle_signals(signals, caches, opt.state_file.clone()));
 
         server.serve().await?;
 
@@ -261,55 +322,15 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 根据 Cookie / 根目录 / 只读开关构建一个用户实例的 FileSystem 与 DavHandler。
-/// 其余全局参数（缓存、上传、strip_prefix 等）沿用命令行配置。
-fn build_user_runtime(
-    opt: &Opt,
-    cookie_str: &str,
-    root: String,
-    read_only: bool,
-) -> anyhow::Result<(QuarkDriveFileSystem, DavHandler)> {
-    let init_cookie = Arc::new(DashMap::new());
-    for pair in cookie_str.split(';') {
-        if let Some((k, v)) = pair.trim().split_once('=') {
-            init_cookie.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
-    let drive_config = DriveConfig {
-        api_base_url: "https://drive.quark.cn".to_string(),
-        cookie: init_cookie,
-    };
-    let drive = QuarkDrive::new(drive_config)?;
-    let mut fs = QuarkDriveFileSystem::new(drive, root, opt.cache_size, opt.cache_ttl)?;
-    fs.set_no_trash(opt.no_trash)
-        .set_read_only(read_only)
-        .set_upload_buffer_size(opt.upload_buffer_size)
-        .set_skip_upload_same_size(opt.skip_upload_same_size)
-        .set_prefer_http_download(opt.prefer_http_download)
-        .set_upload_wait_timeout(opt.upload_wait_timeout)
-        .set_chunk_cache_bytes(opt.chunk_cache_mb * 1024 * 1024);
-    let mut dav_server_builder = DavHandler::builder()
-        .filesystem(Box::new(fs.clone()))
-        .locksystem(MemLs::new())
-        .read_buf_size(opt.read_buffer_size)
-        .autoindex(opt.auto_index)
-        .redirect(opt.redirect);
-    if let Some(prefix) = &opt.strip_prefix {
-        dav_server_builder = dav_server_builder.strip_prefix(prefix.clone());
-    }
-    let handler = dav_server_builder.build_handler();
-    Ok((fs, handler))
-}
-
 #[cfg(unix)]
-async fn handle_signals(mut signals: Signals, dir_caches: Vec<Arc<Cache>>) {
+async fn handle_signals(mut signals: Signals, dir_caches: Vec<Arc<Cache>>, state_file: Option<PathBuf>) {
     while let Some(signal) = signals.next().await {
         match signal {
             SIGHUP => {
                 for c in &dir_caches {
                     c.invalidate_all();
                 }
-                info!("directory cache invalidated by SIGHUP");
+                info!(state_file = ?state_file, "directory cache invalidated by SIGHUP");
             }
             _ => unreachable!(),
         }

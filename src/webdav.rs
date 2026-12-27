@@ -29,12 +29,21 @@ pub struct UserRuntime {
     pub fs: QuarkDriveFileSystem,
 }
 
+/// 认证后端：静态用户表（单账号 / users-config）或分发系统注册表（state-file）
+#[derive(Clone)]
+pub enum AuthBackend {
+    Static {
+        users: Arc<Vec<UserRuntime>>,
+        /// true = 必须带 Basic Auth 且命中某个用户；false = 单账号无认证模式，直接用第一个用户
+        auth_required: bool,
+    },
+    Registry(Arc<crate::accounts::AccountRegistry>),
+}
+
 pub struct WebDavServer {
     pub host: String,
     pub port: u16,
-    pub users: Arc<Vec<UserRuntime>>,
-    /// true = 必须带 Basic Auth 且命中某个用户；false = 单账号无认证模式，直接用第一个用户
-    pub auth_required: bool,
+    pub backend: AuthBackend,
     pub tls_config: Option<(PathBuf, PathBuf)>,
     pub strip_prefix: Option<String>,
 }
@@ -47,8 +56,7 @@ impl WebDavServer {
             .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
 
         let make_svc = MakeSvc {
-            users: self.users.clone(),
-            auth_required: self.auth_required,
+            backend: self.backend.clone(),
             strip_prefix: self.strip_prefix.clone(),
         };
 
@@ -82,8 +90,7 @@ impl WebDavServer {
 
 #[derive(Clone)]
 pub struct QuarkDriveWebDav {
-    users: Arc<Vec<UserRuntime>>,
-    auth_required: bool,
+    backend: AuthBackend,
     strip_prefix: Option<String>,
 }
 
@@ -147,6 +154,93 @@ impl QuarkDriveWebDav {
                 .unwrap(),
         )
     }
+
+    /// 处理 WebDAV COPY：同账号内（同一母账号）走夸克云端复制接口，实现秒复制。
+    /// 返回 None 表示不拦截（交给 dav-server 默认处理）。
+    async fn handle_copy(
+        &self,
+        fs: &QuarkDriveFileSystem,
+        req: &Request<hyper::body::Incoming>,
+    ) -> Option<Response<Body>> {
+        let dest_raw = req.headers().get("destination")?.to_str().ok()?.to_string();
+        let dest_path = extract_destination_path(&dest_raw)?;
+        let src_path = req.uri().path().to_string();
+        let overwrite = req
+            .headers()
+            .get("overwrite")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| !s.eq_ignore_ascii_case("f"))
+            .unwrap_or(true);
+
+        let src_fs = self.compute_fs_path(fs, &src_path);
+        let dst_fs = self.compute_fs_path(fs, &dest_path);
+        if src_fs == dst_fs {
+            return Some(simple_response(403, "source and destination are the same"));
+        }
+        if fs.is_read_only() {
+            return Some(simple_response(403, "read only"));
+        }
+        let src = match fs.get_file(src_fs.clone()).await {
+            Ok(Some(f)) => f,
+            Ok(None) => return Some(simple_response(404, "source not found")),
+            Err(e) => {
+                error!(path = %src_fs.display(), error = ?e, "copy: lookup source failed");
+                return Some(simple_response(500, "lookup source failed"));
+            }
+        };
+        let parent = match dst_fs.parent() {
+            Some(p) => p.to_path_buf(),
+            None => return Some(simple_response(409, "invalid destination")),
+        };
+        match fs.get_file(parent).await {
+            Ok(Some(p)) if p.dir => {}
+            Ok(Some(_)) => return Some(simple_response(409, "destination parent is not a directory")),
+            _ => return Some(simple_response(409, "destination parent not found")),
+        }
+        let existed = matches!(fs.get_file(dst_fs.clone()).await, Ok(Some(_)));
+        if existed && !overwrite {
+            return Some(simple_response(412, "destination exists and Overwrite: F"));
+        }
+        debug!(from = %src_fs.display(), to = %dst_fs.display(), src_fid = %src.fid, existed, "copy: server side copy");
+        match fs.instant_copy(&src_fs, &dst_fs, overwrite).await {
+            Ok(overwritten) => {
+                let status = if overwritten { 204 } else { 201 };
+                Some(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+            }
+            Err(e) => {
+                error!(from = %src_fs.display(), to = %dst_fs.display(), error = ?e, "copy failed");
+                Some(simple_response(500, "copy failed"))
+            }
+        }
+    }
+}
+
+/// 从 WebDAV Destination 头里提取路径部分（支持绝对 URL 或绝对路径）
+fn extract_destination_path(dest: &str) -> Option<String> {
+    let dest = dest.trim();
+    if dest.is_empty() {
+        return None;
+    }
+    if dest.starts_with("http://") || dest.starts_with("https://") {
+        let url = url::Url::parse(dest).ok()?;
+        Some(url.path().to_string())
+    } else if dest.starts_with('/') {
+        Some(dest.to_string())
+    } else {
+        None
+    }
+}
+
+fn simple_response(status: u16, msg: &str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .body(Body::from(msg.to_string()))
+        .unwrap()
 }
 
 fn percent_decode(s: &str) -> String {
@@ -630,19 +724,24 @@ mod tests {
             .filesystem(Box::new(fs.clone()))
             .build_handler();
         QuarkDriveWebDav {
-            users: Arc::new(vec![UserRuntime {
-                username: String::new(),
-                password: String::new(),
-                handler,
-                fs,
-            }]),
-            auth_required: false,
+            backend: AuthBackend::Static {
+                users: Arc::new(vec![UserRuntime {
+                    username: String::new(),
+                    password: String::new(),
+                    handler,
+                    fs,
+                }]),
+                auth_required: false,
+            },
             strip_prefix: strip_prefix.map(|s| s.to_string()),
         }
     }
 
     fn compute_path(w: &QuarkDriveWebDav, p: &str) -> std::path::PathBuf {
-        w.compute_fs_path(&w.users[0].fs, p)
+        match &w.backend {
+            AuthBackend::Static { users, .. } => w.compute_fs_path(&users[0].fs, p),
+            _ => unreachable!(),
+        }
     }
 
     #[test]
@@ -808,8 +907,7 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, req: Request<hyper::body::Incoming>) -> Self::Future {
-        let users = self.users.clone();
-        let auth_required = self.auth_required;
+        let backend = self.backend.clone();
         let is_browser = Self::is_browser_request(&req);
         let req_path = req.uri().path().to_string();
         let req_method = req.method().clone();
@@ -820,35 +918,59 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
         let browser_handler = self.clone();
 
         Box::pin(async move {
-            // 选择用户：认证模式下必须 Basic Auth 命中；否则用第一个用户
-            let user: UserRuntime = if auth_required {
-                let matched = req.headers().typed_get::<Authorization<Basic>>().and_then(|Authorization(basic)| {
-                    users
-                        .iter()
-                        .find(|u| u.username == basic.username() && u.password == basic.password())
-                        .cloned()
-                });
-                match matched {
-                    Some(u) => u,
-                    None => {
-                        return Ok(Response::builder()
-                            .status(401)
-                            .header("WWW-Authenticate", "Basic realm=\"quarkdrive-webdav\"")
-                            .body(Body::from("Authentication required"))
-                            .unwrap());
+            // 选择用户：静态用户表 或 分发系统注册表
+            let unauthorized = || {
+                Ok(Response::builder()
+                    .status(401)
+                    .header("WWW-Authenticate", "Basic realm=\"quarkdrive-webdav\"")
+                    .body(Body::from("Authentication required"))
+                    .unwrap())
+            };
+            let user: UserRuntime = match &backend {
+                AuthBackend::Static { users, auth_required } => {
+                    if *auth_required {
+                        let matched = req.headers().typed_get::<Authorization<Basic>>().and_then(|Authorization(basic)| {
+                            users
+                                .iter()
+                                .find(|u| u.username == basic.username() && u.password == basic.password())
+                                .cloned()
+                        });
+                        match matched {
+                            Some(u) => u,
+                            None => return unauthorized(),
+                        }
+                    } else {
+                        match users.first() {
+                            Some(u) => u.clone(),
+                            None => {
+                                return Ok(Response::builder()
+                                    .status(500)
+                                    .body(Body::from("no webdav user configured"))
+                                    .unwrap());
+                            }
+                        }
                     }
                 }
-            } else {
-                match users.first() {
-                    Some(u) => u.clone(),
-                    None => {
-                        return Ok(Response::builder()
-                            .status(500)
-                            .body(Body::from("no webdav user configured"))
-                            .unwrap());
+                AuthBackend::Registry(reg) => {
+                    let matched = req
+                        .headers()
+                        .typed_get::<Authorization<Basic>>()
+                        .and_then(|Authorization(basic)| {
+                            reg.authenticate(basic.username(), basic.password())
+                        });
+                    match matched {
+                        Some(u) => u,
+                        None => return unauthorized(),
                     }
                 }
             };
+
+            // WebDAV COPY：同一账号内走夸克云端复制（秒复制）
+            if req_method.as_str() == "COPY" {
+                if let Some(resp) = browser_handler.handle_copy(&user.fs, &req).await {
+                    return Ok(resp);
+                }
+            }
 
             if is_browser {
                 if let Some(resp) = browser_handler
@@ -895,8 +1017,7 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
 
 #[derive(Clone)]
 pub struct MakeSvc {
-    pub users: Arc<Vec<UserRuntime>>,
-    pub auth_required: bool,
+    pub backend: AuthBackend,
     pub strip_prefix: Option<String>,
 }
 
@@ -906,14 +1027,12 @@ impl Service<()> for MakeSvc {
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, _: ()) -> Self::Future {
-        let users = self.users.clone();
-        let auth_required = self.auth_required;
+        let backend = self.backend.clone();
         let strip_prefix = self.strip_prefix.clone();
 
         Box::pin(async move {
             Ok(QuarkDriveWebDav {
-                users,
-                auth_required,
+                backend,
                 strip_prefix,
             })
         })

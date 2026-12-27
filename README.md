@@ -165,3 +165,57 @@ services:
       - ./secrets:/run/secrets:ro
     command: ["--users-config", "/etc/quarkdrive/users.json"]
 ```
+
+## 分发系统（管理员 → 母账号 → 子账号）
+
+通过 `--state-file <path>`（环境变量 `STATE_FILE`）启用分发模式：一个进程内管理多个母账号（夸克网盘 Cookie），每个母账号下可分配多个子账号，子账号独立设置 **可见根目录** 与 **权限（只读 / 读写）**。配置持久化在状态 JSON 文件中，支持热更新（改动即时生效，无需重启）。
+
+```bash
+quarkdrive-webdav   --state-file /etc/quarkdrive/state.json   --admin-addr 127.0.0.1:8081   --admin-key  <随机密钥，如 openssl rand -hex 24>   -p 8080
+```
+
+- **WebDAV 端口**（`-p`）：只接受子账号登录（HTTP Basic Auth），按子账号映射到所属母账号的网盘目录
+- **管理端口**（`--admin-addr`，默认 `127.0.0.1:8081`）：管理面板 + REST API，需要 `Authorization: Bearer <admin-key>`
+- 打开 `http://<admin-addr>/` 即为管理面板：添加/删除母账号、更换 Cookie、给母账号分配子账号、切换只读/读写、启用/禁用、改密码
+- 权限说明：
+  - `readwrite`（读写）：可读写、上传、删除、复制、移动
+  - `readonly`（只读）：所有写操作返回 403
+  - 全局 `--read-only` 为真时所有子账号强制只读
+
+### 管理 API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/state` | 全部母账号 + 子账号（Cookie 脱敏） |
+| GET | `/api/users` | 子账号扁平列表 |
+| POST | `/api/masters` | 新增母账号 `{name, cookie}` |
+| PATCH | `/api/masters/{id}` | 改名称 / 换 Cookie / 启停 `{name?, cookie?, enabled?}` |
+| DELETE | `/api/masters/{id}` | 删除母账号（连带子账号） |
+| POST | `/api/masters/{id}/children` | 新增子账号 `{username, password, root?, permission?, enabled?}` |
+| PATCH | `/api/children/{id}` | 改子账号 `{username?, password?, root?, permission?, enabled?}` |
+| DELETE | `/api/children/{id}` | 删除子账号 |
+
+示例：
+
+```bash
+# 添加母账号
+curl -X POST http://127.0.0.1:8081/api/masters   -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json'   -d '{"name":"主账号A","cookie":"b-user-id=...; ctoken=..."}'
+
+# 在母账号下添加子账号（只读、只能看 /影视）
+curl -X POST http://127.0.0.1:8081/api/masters/<master_id>/children   -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json'   -d '{"username":"bob","password":"secret","root":"/影视","permission":"readonly"}'
+
+# 修改子账号权限为读写
+curl -X PATCH http://127.0.0.1:8081/api/children/<child_id>   -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json'   -d '{"permission":"readwrite"}'
+```
+
+子账号的 `root` 相对于母账号网盘根目录，子账号的 `/` 即映射到该目录，互相隔离。
+
+## 同账号秒复制（WebDAV COPY）
+
+在同一母账号内复制文件或文件夹时，`COPY` 请求直接调用夸克云端 `/file/copy` 接口（服务端复制，不经过本地下载/上传），**大文件也是秒级完成**（实测 616MB 文件约 1 秒）。支持：
+
+- 文件与整个文件夹复制
+- `Destination` 支持完整 URL 或路径
+- `Overwrite: F` 目标存在返回 412；`Overwrite: T` 覆盖后返回 204；新建返回 201
+- 目标文件名与源不同时自动重命名
+- 只读子账号返回 403；目标父目录不存在返回 409

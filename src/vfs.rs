@@ -150,7 +150,11 @@ impl QuarkDriveFileSystem {
         }
     }
 
-    async fn get_file(&self, path: PathBuf) -> Result<Option<QuarkFile>, FsError> {
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) async fn get_file(&self, path: PathBuf) -> Result<Option<QuarkFile>, FsError> {
         let file = self.find_in_cache(&path).await?;
         if let Some(file) = file {
             trace!(path = %path.display(), file_id = %file.fid, "file found in cache");
@@ -185,6 +189,111 @@ impl QuarkDriveFileSystem {
             return self.root.clone();
         }
         self.root.join(rel_path)
+    }
+}
+
+impl QuarkDriveFileSystem {
+    /// 同账号云端秒复制（文件或目录），走夸克 `/file/copy` 接口，不经过本地下载/上传。
+    /// `from` / `to` 均为网盘内绝对路径（已包含该用户的 root）。
+    /// 返回 true 表示目标原本已存在并被覆盖（调用方据此返回 204 / 201）。
+    pub(crate) async fn instant_copy(
+        &self,
+        from: &Path,
+        to: &Path,
+        overwrite: bool,
+    ) -> Result<bool, FsError> {
+        if self.read_only {
+            return Err(FsError::Forbidden);
+        }
+        let src = self
+            .get_file(from.to_path_buf())
+            .await?
+            .ok_or(FsError::NotFound)?;
+        let to_parent = to.parent().ok_or(FsError::Forbidden)?;
+        let dest_parent = self
+            .get_file(to_parent.to_path_buf())
+            .await?
+            .ok_or(FsError::NotFound)?;
+        if !dest_parent.dir {
+            return Err(FsError::Forbidden);
+        }
+        let dest_name = to
+            .file_name()
+            .ok_or(FsError::Forbidden)?
+            .to_string_lossy()
+            .into_owned();
+
+        let existing = self.get_file(to.to_path_buf()).await?;
+        let overwritten = existing.is_some();
+        if let Some(ex) = existing {
+            if !overwrite {
+                return Err(FsError::Exists);
+            }
+            debug!(path = %to.display(), fid = %ex.fid, "instant_copy: removing existing destination");
+            self.drive
+                .remove_file(&ex.fid, !self.no_trash)
+                .await
+                .map_err(|err| {
+                    error!(path = %to.display(), error = %err, "instant_copy: remove destination failed");
+                    FsError::GeneralFailure
+                })?;
+            self.dir_cache.invalidate(to_parent).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+
+        debug!(from = %from.display(), to = %to.display(), src_fid = %src.fid, "instant_copy: server side copy");
+        let task_id = self
+            .drive
+            .copy_file(&src.fid, &dest_parent.fid)
+            .await
+            .map_err(|err| {
+                error!(from = %from.display(), to = %to.display(), error = %err, "instant_copy: copy api failed");
+                FsError::GeneralFailure
+            })?;
+        self.drive
+            .wait_task(&task_id, std::time::Duration::from_secs(60))
+            .await
+            .map_err(|err| {
+                error!(from = %from.display(), to = %to.display(), task = %task_id, error = %err, "instant_copy: wait task failed");
+                FsError::GeneralFailure
+            })?;
+
+        // 目标文件名和源文件名不同 → 复制后重命名
+        // 注意：云端复制出来的文件先保持源文件名，需要先按源名找到它再改名
+        if dest_name != src.file_name {
+            let copied_path = to_parent.join(&src.file_name);
+            let mut new_fid: Option<String> = None;
+            for _ in 0..10 {
+                self.dir_cache.invalidate(to_parent).await;
+                if let Some(f) = self.get_file(copied_path.clone()).await? {
+                    new_fid = Some(f.fid);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            match new_fid {
+                Some(fid) => {
+                    self.drive
+                        .rename_file(&fid, &dest_name)
+                        .await
+                        .map_err(|err| {
+                            error!(to = %to.display(), error = %err, "instant_copy: rename after copy failed");
+                            FsError::GeneralFailure
+                        })?;
+                }
+                None => {
+                    error!(to = %to.display(), "instant_copy: copied file not found in destination");
+                    return Err(FsError::GeneralFailure);
+                }
+            }
+        }
+
+        // 让目录缓存尽快看到新内容
+        self.dir_cache.invalidate(to_parent).await;
+        self.dir_cache.invalidate(to).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        self.dir_cache.invalidate(to_parent).await;
+        Ok(overwritten)
     }
 }
 
@@ -509,9 +618,12 @@ impl DavFileSystem for QuarkDriveFileSystem {
     }
 
     fn copy<'a>(&'a self, from_dav: &'a DavPath, to_dav: &'a DavPath) -> FsFuture<'a, ()> {
-        // not support by quark api
+        let from = self.normalize_dav_path(from_dav);
+        let to = self.normalize_dav_path(to_dav);
         async move {
-            Err(FsError::NotImplemented)
+            // 云端秒复制（夸克 /file/copy 接口）
+            self.instant_copy(&from, &to, true).await?;
+            Ok(())
         }.boxed()
     }
 

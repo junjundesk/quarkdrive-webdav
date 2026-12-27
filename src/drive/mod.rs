@@ -489,6 +489,70 @@ impl QuarkDrive {
         }
         Ok(())
     }
+
+    /// 云端复制（服务端秒复制）：把一个文件/文件夹复制到目标目录下。
+    /// 返回夸克异步任务 task_id，可配合 `wait_task` 等待完成。
+    pub async fn copy_file(
+        &self,
+        file_id: &str,
+        to_parent_file_id: &str,
+    ) -> Result<String> {
+        debug!(file_id = %file_id, to_parent_file_id = %to_parent_file_id, "copy file (server side)");
+        let req = CopyFileRequest {
+            filelist: vec![file_id.to_string()],
+            to_pdir_fid: to_parent_file_id.to_string(),
+        };
+        let res: CopyFileResponse = self
+            .post_request(
+                format!("{}/1/clouddrive/file/copy?pr=ucpro&fr=pc", self.config.api_base_url),
+                &req,
+                None,
+            )
+            .await?
+            .context("expect response")?;
+
+        if res.status != 200 {
+            return Err(anyhow::anyhow!("copy file failed: {}", res.message));
+        }
+        Ok(res.data.task_id)
+    }
+
+    /// 轮询夸克异步任务直到完成（status==2）或超时。
+    pub async fn wait_task(&self, task_id: &str, timeout: Duration) -> Result<()> {
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let res: TaskResponse = self
+                .get_request(
+                    format!(
+                        "{}/1/clouddrive/task?pr=ucpro&fr=pc&task_id={}",
+                        self.config.api_base_url, task_id
+                    ),
+                    None,
+                )
+                .await?
+                .context("expect task response")?;
+            if res.status != 200 {
+                return Err(anyhow::anyhow!("query task failed: {}", res.message));
+            }
+            if res.data.status == 2 {
+                return Ok(());
+            }
+            if res.data.finished_at > 0 {
+                return Err(anyhow::anyhow!(
+                    "task {} finished with status {}",
+                    task_id,
+                    res.data.status
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(anyhow::anyhow!("task {} timeout", task_id));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
     async fn delete_file(&self, file_id: &str) -> Result<()> {
         debug!(file_id = %file_id, "delete file");
         let req = DeleteFilesRequest {

@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuarkDrive 分发系统管理面板</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: #f3f4f6; color: #1f2937; padding: 24px; }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .sub { color: #6b7280; font-size: 13px; margin-bottom: 16px; }
+  .card { background: #fff; border-radius: 10px; padding: 16px 20px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input, select { padding: 7px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  input:focus, select:focus { outline: none; border-color: #2563eb; }
+  button { padding: 7px 14px; border: none; border-radius: 6px; background: #2563eb; color: #fff; font-size: 14px; cursor: pointer; }
+  button:hover { background: #1d4ed8; }
+  button.ghost { background: #e5e7eb; color: #374151; }
+  button.ghost:hover { background: #d1d5db; }
+  button.danger { background: #dc2626; }
+  button.danger:hover { background: #b91c1c; }
+  button.small { padding: 3px 9px; font-size: 12px; }
+  .master { border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  .master-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .mname { font-weight: 600; font-size: 15px; }
+  .mask { color: #6b7280; font-size: 12px; font-family: monospace; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 99px; margin-left: 6px; vertical-align: middle; }
+  .tag.on { background: #dcfce7; color: #166534; }
+  .tag.off { background: #fee2e2; color: #991b1b; }
+  .tag.ro { background: #e0e7ff; color: #3730a3; }
+  .tag.rw { background: #fef3c7; color: #92400e; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  th, td { text-align: left; padding: 7px 8px; font-size: 13px; border-bottom: 1px solid #f0f0f0; }
+  th { color: #6b7280; font-weight: 500; }
+  .child-form { margin-top: 10px; padding-top: 10px; border-top: 1px dashed #e5e7eb; }
+  .msg { padding: 8px 12px; border-radius: 6px; font-size: 13px; margin-bottom: 12px; display: none; }
+  .msg.ok { display: block; background: #dcfce7; color: #166534; }
+  .msg.err { display: block; background: #fee2e2; color: #991b1b; }
+  .empty { color: #9ca3af; font-size: 13px; padding: 8px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>QuarkDrive 分发系统</h1>
+  <div class="sub">母账号（夸克网盘 Cookie）→ 子账号（WebDAV 用户名 / 密码 / 目录 / 权限）</div>
+
+  <div id="msg" class="msg"></div>
+
+  <div class="card">
+    <div class="row">
+      <span style="font-size:14px;color:#374151">管理密钥：</span>
+      <input id="key" type="password" placeholder="ADMIN_KEY" style="flex:1;min-width:180px">
+      <button onclick="saveKey()">连接</button>
+      <button class="ghost" onclick="load()">刷新</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <b style="font-size:15px">添加母账号</b>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <input id="m-name" placeholder="名称（如：主账号A）" style="width:160px">
+      <input id="m-cookie" placeholder="夸克网盘 Cookie（b-user-id=...; ctoken=...）" style="flex:1;min-width:260px">
+      <button onclick="addMaster()">添加</button>
+    </div>
+  </div>
+
+  <div id="masters"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+
+function msg(text, ok) {
+  const el = $('msg');
+  el.className = 'msg ' + (ok ? 'ok' : 'err');
+  el.textContent = text;
+  if (ok) setTimeout(() => { el.className = 'msg'; }, 2500);
+}
+
+function saveKey() {
+  localStorage.setItem('adminKey', $('key').value.trim());
+  load();
+}
+
+async function api(method, path, body) {
+  const key = localStorage.getItem('adminKey') || '';
+  const res = await fetch(path, {
+    method,
+    headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function load() {
+  try {
+    state = await api('GET', '/api/state');
+    render();
+  } catch (e) {
+    msg('加载失败：' + e.message, false);
+  }
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function render() {
+  const box = $('masters');
+  if (!state.masters.length) {
+    box.innerHTML = '<div class="card empty">还没有母账号，先在上面添加一个。</div>';
+    return;
+  }
+  box.innerHTML = state.masters.map(m => {
+    const kids = m.children.map(c => `
+      <tr>
+        <td>${esc(c.username)}</td>
+        <td>${esc(c.root)}</td>
+        <td><span class="tag ${c.permission === 'readonly' ? 'ro' : 'rw'}">${c.permission === 'readonly' ? '只读' : '读写'}</span></td>
+        <td><span class="tag ${c.enabled ? 'on' : 'off'}">${c.enabled ? '启用' : '禁用'}</span></td>
+        <td style="white-space:nowrap">
+          <button class="small ghost" onclick="toggleChild('${c.id}', ${c.enabled})">${c.enabled ? '禁用' : '启用'}</button>
+          <button class="small ghost" onclick="flipPerm('${c.id}', '${c.permission}')">切只读/读写</button>
+          <button class="small ghost" onclick="resetChildPw('${c.id}')">改密</button>
+          <button class="small danger" onclick="delChild('${c.id}', '${esc(c.username)}')">删除</button>
+        </td>
+      </tr>`).join('');
+    return `
+      <div class="master">
+        <div class="master-head">
+          <div>
+            <span class="mname">${esc(m.name)}</span>
+            <span class="tag ${m.enabled ? 'on' : 'off'}">${m.enabled ? '启用' : '禁用'}</span>
+            <div class="mask">Cookie: ${esc(m.cookie)}</div>
+          </div>
+          <div>
+            <button class="small ghost" onclick="toggleMaster('${m.id}', ${m.enabled})">${m.enabled ? '禁用' : '启用'}</button>
+            <button class="small ghost" onclick="editMasterCookie('${m.id}')">更换 Cookie</button>
+            <button class="small danger" onclick="delMaster('${m.id}', '${esc(m.name)}')">删除母账号</button>
+          </div>
+        </div>
+        ${m.children.length ? `
+        <table>
+          <thead><tr><th>子账号</th><th>可见根目录</th><th>权限</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>${kids}</tbody>
+        </table>` : '<div class="empty">还没有子账号</div>'}
+        <div class="child-form row">
+          <b style="font-size:13px">添加子账号：</b>
+          <input id="u-${m.id}" placeholder="用户名" style="width:120px">
+          <input id="p-${m.id}" placeholder="密码" style="width:120px">
+          <input id="r-${m.id}" placeholder="根目录（默认 /）" style="width:150px" value="/">
+          <select id="perm-${m.id}">
+            <option value="readwrite">读写</option>
+            <option value="readonly">只读</option>
+          </select>
+          <button class="small" onclick="addChild('${m.id}')">添加子账号</button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+async function addMaster() {
+  const name = $('m-name').value.trim();
+  const cookie = $('m-cookie').value.trim();
+  if (!name || !cookie) return msg('请填写名称和 Cookie', false);
+  try {
+    await api('POST', '/api/masters', { name, cookie });
+    $('m-name').value = ''; $('m-cookie').value = '';
+    msg('母账号已添加', true);
+    load();
+  } catch (e) { msg('添加失败：' + e.message, false); }
+}
+
+async function delMaster(id, name) {
+  if (!confirm('删除母账号「' + name + '」及其所有子账号？')) return;
+  try { await api('DELETE', '/api/masters/' + id); msg('已删除', true); load(); }
+  catch (e) { msg('删除失败：' + e.message, false); }
+}
+
+async function toggleMaster(id, enabled) {
+  try { await api('PATCH', '/api/masters/' + id, { enabled: !enabled }); load(); }
+  catch (e) { msg('操作失败：' + e.message, false); }
+}
+
+async function editMasterCookie(id) {
+  const cookie = prompt('粘贴新的夸克 Cookie：');
+  if (!cookie || !cookie.trim()) return;
+  try { await api('PATCH', '/api/masters/' + id, { cookie: cookie.trim() }); msg('Cookie 已更新', true); load(); }
+  catch (e) { msg('更新失败：' + e.message, false); }
+}
+
+async function addChild(mid) {
+  const username = $('u-' + mid).value.trim();
+  const password = $('p-' + mid).value.trim();
+  const root = $('r-' + mid).value.trim() || '/';
+  const permission = $('perm-' + mid).value;
+  if (!username || !password) return msg('请填写子账号用户名和密码', false);
+  try {
+    await api('POST', '/api/masters/' + mid + '/children', { username, password, root, permission, enabled: true });
+    msg('子账号已添加', true); load();
+  } catch (e) { msg('添加失败：' + e.message, false); }
+}
+
+async function toggleChild(id, enabled) {
+  try { await api('PATCH', '/api/children/' + id, { enabled: !enabled }); load(); }
+  catch (e) { msg('操作失败：' + e.message, false); }
+}
+
+async function flipPerm(id, current) {
+  const next = current === 'readonly' ? 'readwrite' : 'readonly';
+  try { await api('PATCH', '/api/children/' + id, { permission: next }); load(); }
+  catch (e) { msg('操作失败：' + e.message, false); }
+}
+
+async function resetChildPw(id) {
+  const pw = prompt('输入新密码：');
+  if (!pw || !pw.trim()) return;
+  try { await api('PATCH', '/api/children/' + id, { password: pw.trim() }); msg('密码已更新', true); }
+  catch (e) { msg('更新失败：' + e.message, false); }
+}
+
+async function delChild(id, name) {
+  if (!confirm('删除子账号「' + name + '」？')) return;
+  try { await api('DELETE', '/api/children/' + id); msg('已删除', true); load(); }
+  catch (e) { msg('删除失败：' + e.message, false); }
+}
+
+$('key').value = localStorage.getItem('adminKey') || '';
+if ($('key').value) load();
+</script>
+</body>
+</html>

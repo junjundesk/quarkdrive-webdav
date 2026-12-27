@@ -107,6 +107,30 @@ pub struct MoveFileRequest {
 }
 
 #[derive(Debug, Serialize, Clone)]
+pub struct CopyFileRequest {
+    pub filelist: Vec<String>,
+    pub to_pdir_fid: String,
+}
+
+/// 夸克异步任务返回数据（复制/移动/删除等）
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskData {
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub task_type: u32,
+    #[serde(default)]
+    pub task_title: String,
+    /// 任务状态：1=进行中，2=已完成
+    #[serde(default)]
+    pub status: u32,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub finished_at: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct UpPreRequest {
     pub file_name: String,
     pub size: u64,
@@ -174,6 +198,10 @@ pub type UpHashResponse = Response<UpHashResponseData, EmptyMetadata>;
 pub type AuthResponse = Response<AuthResponseData, EmptyMetadata>;
 
 pub type FinishResponse = Response<EmptyData, EmptyMetadata>;
+
+pub type CopyFileResponse = Response<TaskData, EmptyMetadata>;
+
+pub type TaskResponse = Response<TaskData, EmptyMetadata>;
 
 
 impl GetFilesDownloadUrlsResponse {
