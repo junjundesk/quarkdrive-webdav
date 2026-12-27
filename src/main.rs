@@ -16,13 +16,14 @@ use {signal_hook::consts::signal::*, signal_hook_tokio::Signals};
 use cache::Cache;
 use drive::*;
 use vfs::QuarkDriveFileSystem;
-use webdav::WebDavServer;
+use webdav::{UserRuntime, WebDavServer};
 
 mod cache;
 mod prefetch;
 mod drive;
 mod vfs;
 mod webdav;
+mod users;
 use tokio::time::interval;
 
 #[derive(Parser, Debug)]
@@ -46,6 +47,10 @@ struct Opt {
     /// WebDAV authentication password
     #[arg(short = 'W', long, env = "WEBDAV_AUTH_PASSWORD")]
     auth_password: Option<String>,
+    /// 多账号配置文件（JSON）。每个用户独立 Cookie / 根目录 / 只读权限；
+    /// 指定后忽略 QUARK_COOKIE / WEBDAV_AUTH_USER / WEBDAV_AUTH_PASSWORD / WEBDAV_ROOT
+    #[arg(long, env = "USERS_CONFIG")]
+    users_config: Option<PathBuf>,
     /// Automatically generate index.html
     #[arg(short = 'I', long)]
     auto_index: bool,
@@ -162,56 +167,68 @@ async fn main() -> anyhow::Result<()> {
         .with_timer(tracing_subscriber::fmt::time::time())
         .init();
 
-    let cookie_str = opt.quark_cookie.unwrap_or_else(||{ 
-        panic!("QUARK_COOKIE must be specified. Please set it in the environment or use --quark-cookie option.");
-    });
-    let init_cookie = Arc::new(DashMap::new());
-    for pair in cookie_str.split(';') {
-        if let Some((k, v)) = pair.trim().split_once('=') {
-            init_cookie.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
-    let drive_config = DriveConfig {
-        api_base_url: "https://drive.quark.cn".to_string(),
-        cookie: init_cookie,
-    };
-    let auth_user = opt.auth_user;
-    let auth_password = opt.auth_password;
-    if (auth_user.is_some() && auth_password.is_none())
-        || (auth_user.is_none() && auth_password.is_some())
-    {
-        bail!("auth-user and auth-password must be specified together.");
-    }
-
-    let tls_config = match (opt.tls_cert, opt.tls_key) {
+    let tls_config = match (opt.tls_cert.clone(), opt.tls_key.clone()) {
         (Some(cert), Some(key)) => Some((cert, key)),
         (None, None) => None,
         _ => bail!("tls-cert and tls-key must be specified together."),
     };
-    let drive = QuarkDrive::new(drive_config)?;
-    let mut fs = QuarkDriveFileSystem::new(drive, opt.root, opt.cache_size, opt.cache_ttl)?;
-    fs.set_no_trash(opt.no_trash)
-        .set_read_only(opt.read_only)
-        .set_upload_buffer_size(opt.upload_buffer_size)
-        .set_skip_upload_same_size(opt.skip_upload_same_size)
-        .set_prefer_http_download(opt.prefer_http_download)
-        .set_upload_wait_timeout(opt.upload_wait_timeout)
-        .set_chunk_cache_bytes(opt.chunk_cache_mb * 1024 * 1024);
-    let cache = Arc::new(fs.dir_cache.clone());
-    start_periodic_invalidate(cache.clone(), opt.refresh_cache_secs_interval);
-    let fs_for_browser = fs.clone();
-    let strip_prefix = opt.strip_prefix.clone();
-    let mut dav_server_builder = DavHandler::builder()
-        .filesystem(Box::new(fs))
-        .locksystem(MemLs::new())
-        .read_buf_size(opt.read_buffer_size)
-        .autoindex(opt.auto_index)
-        .redirect(opt.redirect);
-    if let Some(prefix) = opt.strip_prefix {
-        dav_server_builder = dav_server_builder.strip_prefix(prefix);
+
+    // 多账号模式：每个用户一份 QuarkDrive + FileSystem + DavHandler
+    // 单账号模式：沿用原有 --quark-cookie / --auth-user / --auth-password / --root 参数
+    let mut runtimes: Vec<UserRuntime> = Vec::new();
+    let mut caches: Vec<Arc<Cache>> = Vec::new();
+    let auth_required: bool;
+
+    if let Some(cfg_path) = opt.users_config.clone() {
+        let cfg = users::load_users_config(&cfg_path)?;
+        info!(users = cfg.users.len(), path = %cfg_path.display(), "多账号模式已启用");
+        for u in &cfg.users {
+            let cookie_str = u.resolve_cookie()?;
+            let read_only = opt.read_only || u.read_only;
+            let (fs, handler) =
+                build_user_runtime(&opt, &cookie_str, u.root.clone(), read_only)?;
+            info!(
+                username = %u.username,
+                root = %u.root,
+                read_only,
+                "user configured"
+            );
+            caches.push(Arc::new(fs.dir_cache.clone()));
+            runtimes.push(UserRuntime {
+                username: u.username.clone(),
+                password: u.password.clone(),
+                handler,
+                fs,
+            });
+        }
+        auth_required = true;
+    } else {
+        let auth_user = opt.auth_user.clone();
+        let auth_password = opt.auth_password.clone();
+        if (auth_user.is_some() && auth_password.is_none())
+            || (auth_user.is_none() && auth_password.is_some())
+        {
+            bail!("auth-user and auth-password must be specified together.");
+        }
+        let cookie_str = opt.quark_cookie.clone().unwrap_or_else(|| {
+            panic!("QUARK_COOKIE must be specified. Please set it in the environment or use --quark-cookie option, or use --users-config for multi-account mode.");
+        });
+        let (fs, handler) =
+            build_user_runtime(&opt, &cookie_str, opt.root.clone(), opt.read_only)?;
+        caches.push(Arc::new(fs.dir_cache.clone()));
+        let need_auth = auth_user.is_some() && auth_password.is_some();
+        runtimes.push(UserRuntime {
+            username: auth_user.unwrap_or_default(),
+            password: auth_password.unwrap_or_default(),
+            handler,
+            fs,
+        });
+        auth_required = need_auth;
     }
 
-    let dav_server = dav_server_builder.build_handler();
+    for c in &caches {
+        start_periodic_invalidate(c.clone(), opt.refresh_cache_secs_interval);
+    }
     debug!(
         read_buffer_size = opt.read_buffer_size,
         auto_index = opt.auto_index,
@@ -219,14 +236,12 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let server = WebDavServer {
-        host: opt.host,
+        host: opt.host.clone(),
         port: opt.port,
-        auth_user,
-        auth_password,
+        users: Arc::new(runtimes),
+        auth_required,
         tls_config,
-        handler: dav_server,
-        fs: fs_for_browser,
-        strip_prefix,
+        strip_prefix: opt.strip_prefix.clone(),
     };
 
     #[cfg(not(unix))]
@@ -235,7 +250,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let signals = Signals::new([SIGHUP])?;
         let handle = signals.handle();
-        let signals_task = tokio::spawn(handle_signals(signals, cache));
+        let signals_task = tokio::spawn(handle_signals(signals, caches));
 
         server.serve().await?;
 
@@ -246,12 +261,54 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 根据 Cookie / 根目录 / 只读开关构建一个用户实例的 FileSystem 与 DavHandler。
+/// 其余全局参数（缓存、上传、strip_prefix 等）沿用命令行配置。
+fn build_user_runtime(
+    opt: &Opt,
+    cookie_str: &str,
+    root: String,
+    read_only: bool,
+) -> anyhow::Result<(QuarkDriveFileSystem, DavHandler)> {
+    let init_cookie = Arc::new(DashMap::new());
+    for pair in cookie_str.split(';') {
+        if let Some((k, v)) = pair.trim().split_once('=') {
+            init_cookie.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    let drive_config = DriveConfig {
+        api_base_url: "https://drive.quark.cn".to_string(),
+        cookie: init_cookie,
+    };
+    let drive = QuarkDrive::new(drive_config)?;
+    let mut fs = QuarkDriveFileSystem::new(drive, root, opt.cache_size, opt.cache_ttl)?;
+    fs.set_no_trash(opt.no_trash)
+        .set_read_only(read_only)
+        .set_upload_buffer_size(opt.upload_buffer_size)
+        .set_skip_upload_same_size(opt.skip_upload_same_size)
+        .set_prefer_http_download(opt.prefer_http_download)
+        .set_upload_wait_timeout(opt.upload_wait_timeout)
+        .set_chunk_cache_bytes(opt.chunk_cache_mb * 1024 * 1024);
+    let mut dav_server_builder = DavHandler::builder()
+        .filesystem(Box::new(fs.clone()))
+        .locksystem(MemLs::new())
+        .read_buf_size(opt.read_buffer_size)
+        .autoindex(opt.auto_index)
+        .redirect(opt.redirect);
+    if let Some(prefix) = &opt.strip_prefix {
+        dav_server_builder = dav_server_builder.strip_prefix(prefix.clone());
+    }
+    let handler = dav_server_builder.build_handler();
+    Ok((fs, handler))
+}
+
 #[cfg(unix)]
-async fn handle_signals(mut signals: Signals, dir_cache: Arc<Cache>) {
+async fn handle_signals(mut signals: Signals, dir_caches: Vec<Arc<Cache>>) {
     while let Some(signal) = signals.next().await {
         match signal {
             SIGHUP => {
-                dir_cache.invalidate_all();
+                for c in &dir_caches {
+                    c.invalidate_all();
+                }
                 info!("directory cache invalidated by SIGHUP");
             }
             _ => unreachable!(),

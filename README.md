@@ -106,3 +106,62 @@ services:
 本项目可能存在未知的缺陷和风险（包括但不限于设备损坏和账号封禁等），使用者应自行承担使用本项目所产生的所有风险及责任。
 作者不保证本项目的准确性、完整性、及时性、可靠性，也不承担任何因使用本项目而产生的任何损失或损害责任。
 使用本项目即表示您已阅读并同意本免责声明的全部内容。
+
+## 多账号模式（每个用户独立 Cookie / 目录 / 权限）
+
+通过 `--users-config <path>`（环境变量 `USERS_CONFIG`）加载 JSON 配置文件，即可在一个进程内挂载多个夸克账号，每个用户拥有独立的 WebDAV 凭据、根目录和只读权限。
+
+```json
+{
+  "users": [
+    {
+      "username": "alice",
+      "password": "s3cret",
+      "cookie": "b-user-id=...; ctoken=...",
+      "root": "/",
+      "read_only": false
+    },
+    {
+      "username": "bob",
+      "password": "s3cret2",
+      "cookie_file": "/run/secrets/bob-cookie.txt",
+      "root": "/影视",
+      "read_only": true
+    }
+  ]
+}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `username` | 是 | WebDAV 登录用户名（不可重复） |
+| `password` | 是 | WebDAV 登录密码 |
+| `cookie` | 二选一 | 夸克网盘 Cookie 字符串 |
+| `cookie_file` | 二选一 | 存放 Cookie 的文件路径（内容即 Cookie） |
+| `root` | 否 | 该用户可见的根目录，默认 `/`，必须以 `/` 开头 |
+| `read_only` | 否 | 该用户只读，默认 `false`（全局 `--read-only` 为真时所有用户强制只读） |
+
+示例：
+
+```bash
+quarkdrive-webdav --users-config /etc/quarkdrive/users.json -p 8080
+```
+
+说明：
+
+- 启用多账号后忽略 `QUARK_COOKIE` / `WEBDAV_AUTH_USER` / `WEBDAV_AUTH_PASSWORD` / `WEBDAV_ROOT`；
+- 其余全局参数（缓存、上传、`--strip-prefix`、`--auto-index` 等）对所有用户生效；
+- 每个用户的 `/` 映射到各自 `root` 对应的夸克目录，互相隔离、无法访问别人的目录；
+- Docker 挂载配置文件和 Cookie 文件即可，例如：
+
+```yaml
+services:
+  quarkdrive-webdav:
+    image: ghcr.io/chenqimiao/quarkdrive-webdav:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./users.json:/etc/quarkdrive/users.json:ro
+      - ./secrets:/run/secrets:ro
+    command: ["--users-config", "/etc/quarkdrive/users.json"]
+```

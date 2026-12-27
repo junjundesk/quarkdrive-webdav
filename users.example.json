@@ -1,0 +1,18 @@
+{
+  "users": [
+    {
+      "username": "alice",
+      "password": "change-me",
+      "cookie": "b-user-id=...; ctoken=...",
+      "root": "/",
+      "read_only": false
+    },
+    {
+      "username": "bob",
+      "password": "change-me-too",
+      "cookie_file": "/run/secrets/bob-cookie.txt",
+      "root": "/影视",
+      "read_only": true
+    }
+  ]
+}

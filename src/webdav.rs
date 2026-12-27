@@ -15,16 +15,27 @@ use hyper_util::{
 use tokio::net::TcpListener;
 use tracing::{debug, error, info};
 
+use std::sync::Arc;
+
 use crate::vfs::QuarkDriveFileSystem;
+
+/// 一个 WebDAV 用户运行时：独立 Cookie（drive/fs）、独立根目录、独立只读开关、
+/// 独立的 DavHandler。多账号模式下每个用户一份；单账号模式下一份（用户名为空或为配置值）。
+#[derive(Clone)]
+pub struct UserRuntime {
+    pub username: String,
+    pub password: String,
+    pub handler: DavHandler,
+    pub fs: QuarkDriveFileSystem,
+}
 
 pub struct WebDavServer {
     pub host: String,
     pub port: u16,
-    pub auth_user: Option<String>,
-    pub auth_password: Option<String>,
+    pub users: Arc<Vec<UserRuntime>>,
+    /// true = 必须带 Basic Auth 且命中某个用户；false = 单账号无认证模式，直接用第一个用户
+    pub auth_required: bool,
     pub tls_config: Option<(PathBuf, PathBuf)>,
-    pub handler: DavHandler,
-    pub fs: QuarkDriveFileSystem,
     pub strip_prefix: Option<String>,
 }
 
@@ -36,10 +47,8 @@ impl WebDavServer {
             .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
 
         let make_svc = MakeSvc {
-            auth_user: self.auth_user.clone(),
-            auth_password: self.auth_password.clone(),
-            handler: self.handler.clone(),
-            fs: self.fs.clone(),
+            users: self.users.clone(),
+            auth_required: self.auth_required,
             strip_prefix: self.strip_prefix.clone(),
         };
 
@@ -73,10 +82,8 @@ impl WebDavServer {
 
 #[derive(Clone)]
 pub struct QuarkDriveWebDav {
-    auth_user: Option<String>,
-    auth_password: Option<String>,
-    handler: DavHandler,
-    fs: QuarkDriveFileSystem,
+    users: Arc<Vec<UserRuntime>>,
+    auth_required: bool,
     strip_prefix: Option<String>,
 }
 
@@ -93,7 +100,7 @@ impl QuarkDriveWebDav {
         false
     }
 
-    fn compute_fs_path(&self, req_path: &str) -> PathBuf {
+    fn compute_fs_path(&self, fs: &QuarkDriveFileSystem, req_path: &str) -> PathBuf {
         let path = if let Some(ref prefix) = self.strip_prefix {
             let prefix = prefix.trim_end_matches('/');
             req_path
@@ -107,27 +114,28 @@ impl QuarkDriveWebDav {
         let path = path.trim_end_matches('/');
         let path = percent_decode(path);
 
-        if self.fs.root == Path::new("/") {
+        if fs.root == Path::new("/") {
             if path.is_empty() {
                 PathBuf::from("/")
             } else {
                 PathBuf::from("/").join(&path)
             }
         } else if path.is_empty() {
-            self.fs.root.clone()
+            fs.root.clone()
         } else {
-            self.fs.root.join(&path)
+            fs.root.join(&path)
         }
     }
 
     async fn handle_browser_request(
         &self,
+        fs: &QuarkDriveFileSystem,
         req_path: &str,
     ) -> Option<Response<Body>> {
-        let fs_path = self.compute_fs_path(req_path);
+        let fs_path = self.compute_fs_path(fs, req_path);
         debug!(req_path = %req_path, fs_path = %fs_path.display(), "browser: checking path");
 
-        let files = self.fs.dir_cache.get_or_insert(&fs_path.to_string_lossy()).await?;
+        let files = fs.dir_cache.get_or_insert(&fs_path.to_string_lossy()).await?;
         debug!(req_path = %req_path, count = files.len(), "browser: directory listing");
 
         let html = render_directory_html(req_path, &files);
@@ -622,31 +630,38 @@ mod tests {
             .filesystem(Box::new(fs.clone()))
             .build_handler();
         QuarkDriveWebDav {
-            auth_user: None,
-            auth_password: None,
-            handler,
-            fs,
+            users: Arc::new(vec![UserRuntime {
+                username: String::new(),
+                password: String::new(),
+                handler,
+                fs,
+            }]),
+            auth_required: false,
             strip_prefix: strip_prefix.map(|s| s.to_string()),
         }
+    }
+
+    fn compute_path(w: &QuarkDriveWebDav, p: &str) -> std::path::PathBuf {
+        w.compute_fs_path(&w.users[0].fs, p)
     }
 
     #[test]
     fn test_compute_fs_path_root() {
         let webdav = create_test_webdav("/", None);
-        assert_eq!(webdav.compute_fs_path("/"), std::path::PathBuf::from("/"));
+        assert_eq!(compute_path(&webdav, "/"), std::path::PathBuf::from("/"));
     }
 
     #[test]
     fn test_compute_fs_path_simple_file() {
         let webdav = create_test_webdav("/", None);
-        assert_eq!(webdav.compute_fs_path("/test.txt"), std::path::PathBuf::from("/test.txt"));
+        assert_eq!(compute_path(&webdav, "/test.txt"), std::path::PathBuf::from("/test.txt"));
     }
 
     #[test]
     fn test_compute_fs_path_nested() {
         let webdav = create_test_webdav("/", None);
         assert_eq!(
-            webdav.compute_fs_path("/docs/report.pdf"),
+            compute_path(&webdav, "/docs/report.pdf"),
             std::path::PathBuf::from("/docs/report.pdf")
         );
     }
@@ -656,7 +671,7 @@ mod tests {
         let webdav = create_test_webdav("/", Some("/dav"));
         // "/dav/test.txt" after stripping "/dav" → "/test.txt"
         assert_eq!(
-            webdav.compute_fs_path("/dav/test.txt"),
+            compute_path(&webdav, "/dav/test.txt"),
             std::path::PathBuf::from("/test.txt")
         );
     }
@@ -664,16 +679,16 @@ mod tests {
     #[test]
     fn test_compute_fs_path_strip_prefix_root() {
         let webdav = create_test_webdav("/", Some("/dav"));
-        assert_eq!(webdav.compute_fs_path("/dav/"), std::path::PathBuf::from("/"));
-        assert_eq!(webdav.compute_fs_path("/dav"), std::path::PathBuf::from("/"));
+        assert_eq!(compute_path(&webdav, "/dav/"), std::path::PathBuf::from("/"));
+        assert_eq!(compute_path(&webdav, "/dav"), std::path::PathBuf::from("/"));
     }
 
     #[test]
     fn test_compute_fs_path_with_custom_root() {
         let webdav = create_test_webdav("/myroot", None);
-        assert_eq!(webdav.compute_fs_path("/"), std::path::PathBuf::from("/myroot"));
+        assert_eq!(compute_path(&webdav, "/"), std::path::PathBuf::from("/myroot"));
         assert_eq!(
-            webdav.compute_fs_path("/test.txt"),
+            compute_path(&webdav, "/test.txt"),
             std::path::PathBuf::from("/myroot/test.txt")
         );
     }
@@ -682,7 +697,7 @@ mod tests {
     fn test_compute_fs_path_trailing_slash() {
         let webdav = create_test_webdav("/", None);
         assert_eq!(
-            webdav.compute_fs_path("/docs/"),
+            compute_path(&webdav, "/docs/"),
             std::path::PathBuf::from("/docs")
         );
     }
@@ -691,7 +706,7 @@ mod tests {
     fn test_compute_fs_path_percent_encoded() {
         let webdav = create_test_webdav("/", None);
         // "%E6%B5%8B%E8%AF%95" is percent-encoded "测试"
-        let path = webdav.compute_fs_path("/%E6%B5%8B%E8%AF%95.txt");
+        let path = compute_path(&webdav, "/%E6%B5%8B%E8%AF%95.txt");
         assert_eq!(path, std::path::PathBuf::from("/测试.txt"));
     }
 
@@ -699,7 +714,7 @@ mod tests {
     fn test_compute_fs_path_custom_root_and_prefix() {
         let webdav = create_test_webdav("/myroot", Some("/dav"));
         assert_eq!(
-            webdav.compute_fs_path("/dav/file.txt"),
+            compute_path(&webdav, "/dav/file.txt"),
             std::path::PathBuf::from("/myroot/file.txt")
         );
     }
@@ -793,10 +808,8 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, req: Request<hyper::body::Incoming>) -> Self::Future {
-        let should_auth = self.auth_user.is_some() && self.auth_password.is_some();
-        let dav_server = self.handler.clone();
-        let auth_user = self.auth_user.clone();
-        let auth_pwd = self.auth_password.clone();
+        let users = self.users.clone();
+        let auth_required = self.auth_required;
         let is_browser = Self::is_browser_request(&req);
         let req_path = req.uri().path().to_string();
         let req_method = req.method().clone();
@@ -807,42 +820,47 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
         let browser_handler = self.clone();
 
         Box::pin(async move {
-            let mut resp = if should_auth {
-                let auth_user_val = auth_user.clone().unwrap();
-                let auth_pwd_val = auth_pwd.clone().unwrap();
-
-                let user = match req.headers().typed_get::<Authorization<Basic>>() {
-                    Some(Authorization(basic))
-                    if basic.username() == auth_user_val && basic.password() == auth_pwd_val =>
-                        {
-                            basic.username().to_string()
-                        }
-                    _ => {
+            // 选择用户：认证模式下必须 Basic Auth 命中；否则用第一个用户
+            let user: UserRuntime = if auth_required {
+                let matched = req.headers().typed_get::<Authorization<Basic>>().and_then(|Authorization(basic)| {
+                    users
+                        .iter()
+                        .find(|u| u.username == basic.username() && u.password == basic.password())
+                        .cloned()
+                });
+                match matched {
+                    Some(u) => u,
+                    None => {
                         return Ok(Response::builder()
                             .status(401)
                             .header("WWW-Authenticate", "Basic realm=\"quarkdrive-webdav\"")
                             .body(Body::from("Authentication required"))
                             .unwrap());
                     }
-                };
-
-                if is_browser {
-                    if let Some(resp) = browser_handler.handle_browser_request(&req_path).await {
-                        return Ok(resp);
-                    }
                 }
-
-                let config = DavConfig::new().principal(user);
-                dav_server.handle_with(config, req).await
             } else {
-                if is_browser {
-                    if let Some(resp) = browser_handler.handle_browser_request(&req_path).await {
-                        return Ok(resp);
+                match users.first() {
+                    Some(u) => u.clone(),
+                    None => {
+                        return Ok(Response::builder()
+                            .status(500)
+                            .body(Body::from("no webdav user configured"))
+                            .unwrap());
                     }
                 }
-
-                dav_server.handle(req).await
             };
+
+            if is_browser {
+                if let Some(resp) = browser_handler
+                    .handle_browser_request(&user.fs, &req_path)
+                    .await
+                {
+                    return Ok(resp);
+                }
+            }
+
+            let config = DavConfig::new().principal(user.username.clone());
+            let mut resp = user.handler.handle_with(config, req).await;
 
             // RFC 3230: Add Digest header for GET 200 responses
             if req_method == Method::GET && resp.status() == hyper::StatusCode::OK {
@@ -851,10 +869,8 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
                     None => true,
                 };
                 if should_add {
-                    let fs_path = browser_handler.compute_fs_path(&req_path);
-                    if let Some(md5_val) =
-                        browser_handler.fs.get_file_md5_for_path(&fs_path).await
-                    {
+                    let fs_path = browser_handler.compute_fs_path(&user.fs, &req_path);
+                    if let Some(md5_val) = user.fs.get_file_md5_for_path(&fs_path).await {
                         // API normally returns hex MD5; convert to base64 per RFC 3230
                         let b64 = if let Ok(md5_bytes) = hex::decode(&md5_val) {
                             use base64::Engine;
@@ -879,10 +895,8 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
 
 #[derive(Clone)]
 pub struct MakeSvc {
-    pub auth_user: Option<String>,
-    pub auth_password: Option<String>,
-    pub handler: DavHandler,
-    pub fs: QuarkDriveFileSystem,
+    pub users: Arc<Vec<UserRuntime>>,
+    pub auth_required: bool,
     pub strip_prefix: Option<String>,
 }
 
@@ -892,18 +906,14 @@ impl Service<()> for MakeSvc {
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, _: ()) -> Self::Future {
-        let auth_user = self.auth_user.clone();
-        let auth_password = self.auth_password.clone();
-        let handler = self.handler.clone();
-        let fs = self.fs.clone();
+        let users = self.users.clone();
+        let auth_required = self.auth_required;
         let strip_prefix = self.strip_prefix.clone();
 
         Box::pin(async move {
             Ok(QuarkDriveWebDav {
-                auth_user,
-                auth_password,
-                handler,
-                fs,
+                users,
+                auth_required,
                 strip_prefix,
             })
         })
