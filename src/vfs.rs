@@ -1688,13 +1688,18 @@ impl QuarkDavFile {
     /// 秒传 / 提前完成时关掉上传任务。
     ///
     /// 后端既然已经返回 finish，通常不需要再调；但不调的风险是任务悬着、文件要等
-    /// 后台扫一遍才出现。所以调一次，失败只记日志——不能因为收尾失败就回滚一个
+    /// 后台扫一遍才出现——0 字节文件必走 `up_hash` 秒传，实测不调 finish 时 PUT 返回
+    /// 201 而文件根本不存在。所以调一次，失败只记日志：不能因为收尾失败就回滚一个
     /// 已经成功的上传。
     async fn best_effort_finish(&self, st: &StreamUpload) {
-        if st.ctx.task_id.is_empty() || st.ctx.obj_key.is_empty() {
+        self.finish_task(&st.ctx.task_id, &st.ctx.obj_key).await;
+    }
+
+    async fn finish_task(&self, task_id: &str, obj_key: &str) {
+        if task_id.is_empty() || obj_key.is_empty() {
             return;
         }
-        if let Err(err) = self.fs.drive.finish(&st.ctx.obj_key, &st.ctx.task_id).await {
+        if let Err(err) = self.fs.drive.finish(obj_key, task_id).await {
             debug!(file_name = %self.file.file_name, error = %err, "finish after instant upload failed (ignored)");
         }
     }
@@ -1814,6 +1819,7 @@ impl QuarkDavFile {
         if res.data.finish {
             // 秒传
             info!(file_name = %self.file.file_name, "instant upload: hit at up_pre");
+            self.finish_task(&res.data.task_id, &res.data.obj_key).await;
             wait_until_visible().await;
             self.finish_cleanup().await;
             return Ok(());
@@ -1853,6 +1859,7 @@ impl QuarkDavFile {
         })?;
         if res.data.finish {
             info!(file_name = %self.file.file_name, "instant upload: hit at up_hash");
+            self.finish_task(&self.upload_state.task_id, &self.upload_state.obj_key).await;
             wait_until_visible().await;
             self.finish_cleanup().await;
             return Ok(());
@@ -2067,6 +2074,8 @@ impl QuarkDavFile {
 
         if res.data.finish {
             // 秒传
+            self.finish_task(&res.data.task_id, &res.data.obj_key).await;
+            wait_until_visible().await;
             self.finish_cleanup().await;
             return Ok(());
         }
@@ -2115,6 +2124,8 @@ impl QuarkDavFile {
         })?;
         if res.data.finish {
             info!(file_name = %self.file.file_name, "instant upload: empty file hit at up_hash");
+            self.finish_task(&self.upload_state.task_id, &self.upload_state.obj_key).await;
+            wait_until_visible().await;
             self.finish_cleanup().await;
             return Ok(());
         }
