@@ -634,8 +634,12 @@ impl QuarkDrive {
             l_updated_at: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as u64,
             // 上传文件夹？待确认
             dir_name: "".to_string(),
-            // 我们现在真的并发传分片了，让后端按并发模式准备资源。
-            parallel_upload: true,
+            // **必须保持 false。** 实测改成 true 后，OSS 对第 2 片及之后返回
+            // `NoHashContext`（"Has No Hash Context in Parallel Multipart file"），
+            // 48 MB 文件上传直接失败——buffer 模式（up_hash 在分片之前）也一样，
+            // 所以不是调用顺序的问题，是这个开关本身要求一种我们没有提供的
+            // hash context。
+            parallel_upload: false,
         };
 
         let res: UpPreResponse = self

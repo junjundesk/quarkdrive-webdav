@@ -87,9 +87,13 @@ const MAX_PART_SIZE: usize = 64 * 1024 * 1024;
 /// 至少保留 1——小内存机器上不能因为一个 64MB 分片 × 8 并发就吃掉半个 G。
 const MAX_INFLIGHT_BYTES: usize = 256 * 1024 * 1024;
 
-/// 后端没给 `part_thread` 时的默认分片并发。和下载侧的 `AHEAD` 同源：夸克按**连接**
-/// 限速，单流 ~10 Mbps，4 并发实测能到 300 Mbps（见 prefetch.rs 文件头）。
-const DEFAULT_PART_CONCURRENCY: usize = 4;
+/// 默认分片并发。
+///
+/// **1 = 串行**，与线上验证过的行为一致。下载侧的实测（单流 ~10 Mbps、4 并发
+/// 303 Mbps，见 prefetch.rs 文件头）说明并发理论上收益巨大，但上传侧没能验证：
+/// 夸克 OSS 的 multipart 目前不允许我们并发传分片（见 `up_pre` 里 `parallel_upload`
+/// 的注释），所以默认不开。`--upload-concurrency` 留作以后后端放开时的开关。
+const DEFAULT_PART_CONCURRENCY: usize = 1;
 /// 并发上限。下载侧实测 8 并发反而掉速，上传同样别贪。
 const MAX_PART_CONCURRENCY: usize = 8;
 
@@ -125,11 +129,13 @@ fn plan_parts(total: u64, given: u64) -> (usize, u64) {
 }
 
 /// 算出分片并发度：显式配置 > 后端建议 > 默认值，再被内存上界压一道。
-fn plan_concurrency(configured: usize, part_thread: u32, part_size: usize) -> usize {
+///
+/// `part_thread`（后端建议值）**故意不参与决策**：并发分片在夸克 OSS 上目前是坏的
+/// （见 `up_pre` 里 `parallel_upload` 的注释），不能因为后端给了一个建议值就悄悄
+/// 打开。要并发必须显式传 `--upload-concurrency`，由使用者自己承担验证责任。
+fn plan_concurrency(configured: usize, part_size: usize) -> usize {
     let mut concurrency = if configured > 0 {
         configured
-    } else if part_thread > 0 {
-        part_thread as usize
     } else {
         DEFAULT_PART_CONCURRENCY
     };
@@ -215,7 +221,7 @@ impl QuarkDriveFileSystem {
         self
     }
 
-    /// 0 = 自动（用夸克 `up_pre` 返回的 `part_thread`，缺失时取默认值）。
+    /// 0 = 串行（默认）。并发分片在夸克 OSS 上目前会失败，见 `parallel_upload` 的注释。
     pub fn set_upload_concurrency(&mut self, concurrency: usize) -> &mut Self {
         self.upload_concurrency = concurrency;
         self
@@ -1404,11 +1410,7 @@ impl QuarkDavFile {
 
         // 分片大小：优先用后端给的，离谱就夹到安全区间（OSS 允许客户端自定分片大小）
         let (part_size, part_count) = plan_parts(total, res.metadata.part_size);
-        let concurrency = plan_concurrency(
-            self.fs.upload_concurrency,
-            res.metadata.part_thread,
-            part_size,
-        );
+        let concurrency = plan_concurrency(self.fs.upload_concurrency, part_size);
 
         let mime_type = if res.data.format_type.is_empty() {
             "application/octet-stream".to_string()
@@ -2213,7 +2215,7 @@ impl QuarkDavFile {
 
     /// 分片并发度（落盘模式）：只给一个内存上界。
     fn part_concurrency(&self, part_size: usize) -> usize {
-        plan_concurrency(self.fs.upload_concurrency, 0, part_size)
+        plan_concurrency(self.fs.upload_concurrency, part_size)
     }
 
     async fn get_download_url(&self) -> Result<String, FsError> {
@@ -2600,20 +2602,18 @@ mod tests {
 
     #[test]
     fn test_plan_concurrency_priority() {
-        // 显式配置压过后端建议
-        assert_eq!(plan_concurrency(2, 8, 8 * 1024 * 1024), 2);
-        // 后端建议压过默认值
-        assert_eq!(plan_concurrency(0, 3, 8 * 1024 * 1024), 3);
-        // 都没有 → 默认值
-        assert_eq!(plan_concurrency(0, 0, 8 * 1024 * 1024), DEFAULT_PART_CONCURRENCY);
+        assert_eq!(plan_concurrency(2, 8 * 1024 * 1024), 2);
+        // 不传 → 默认值（当前是 1 = 串行，见 DEFAULT_PART_CONCURRENCY 的注释）
+        assert_eq!(plan_concurrency(0, 8 * 1024 * 1024), DEFAULT_PART_CONCURRENCY);
+        assert_eq!(DEFAULT_PART_CONCURRENCY, 1, "默认必须串行：并发分片在夸克 OSS 上未验证");
     }
 
     #[test]
     fn test_plan_concurrency_capped() {
-        assert_eq!(plan_concurrency(64, 0, 8 * 1024 * 1024), MAX_PART_CONCURRENCY);
+        assert_eq!(plan_concurrency(64, 8 * 1024 * 1024), MAX_PART_CONCURRENCY);
         // 内存上界：256MB / 64MB = 4
-        assert_eq!(plan_concurrency(0, 8, 64 * 1024 * 1024), 4);
-        // 再大的分片也至少留 1 条并发，否则上传直接退化成串行
-        assert_eq!(plan_concurrency(8, 0, 1024 * 1024 * 1024), 1);
+        assert_eq!(plan_concurrency(8, 64 * 1024 * 1024), 4);
+        // 再大的分片也至少留 1 条并发
+        assert_eq!(plan_concurrency(8, 1024 * 1024 * 1024), 1);
     }
 }

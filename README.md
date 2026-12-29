@@ -44,13 +44,18 @@ cargo run --release -- --host 127.0.0.1 --state-file "$HOME/.quarkdrive-webdav.j
 ## 上传
 
 上传是「边收边传」：客户端的 body 还在发，分片就已经在往夸克上传了，全程不落本地磁盘。
-总耗时是 `max(客户端发, 夸克收)`，而不是两者相加；分片并发上传（夸克按连接限速，
-单流实测约 10 Mbps，4 并发能到 300 Mbps）。
+总耗时是 `max(客户端发, 夸克收)`，而不是两者相加。
+
+> **分片并发目前不可用。** 下载侧的实测（单流约 10 Mbps、4 并发 300 Mbps）说明并发
+> 理论上收益巨大，但夸克 OSS 的 multipart 拒绝并发分片：第 2 片及之后返回
+> `NoHashContext`（"Has No Hash Context in Parallel Multipart file"）。这个限制与
+> `up_hash` 的调用顺序无关——`buffer` 模式（`up_hash` 在分片之前）同样失败。
+> 所以默认串行；`--upload-concurrency` 保留为开关，等后端放开后再启用。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--upload-mode` / `UPLOAD_MODE` | `stream` | `stream` = 边收边传；`buffer` = 全量写临时文件后再传（旧行为） |
-| `--upload-concurrency` / `UPLOAD_CONCURRENCY` | `0` | 分片并发数。0 = 用夸克 `up_pre` 返回的 `part_thread`，缺失时取 4，上限 8 |
+| `--upload-concurrency` / `UPLOAD_CONCURRENCY` | `0` | 分片并发数。**0 = 串行**，上限 8。并发目前不可用，见下 |
 | `--skip-upload-same-size` | 关 | 大小相同就整文件跳过 |
 | `--upload-wait-timeout` / `UPLOAD_WAIT_TIMEOUT` | `280` | 只对 `buffer` 模式生效：超过这个秒数就先回客户端，后台继续传 |
 
