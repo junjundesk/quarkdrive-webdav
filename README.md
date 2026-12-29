@@ -177,6 +177,8 @@ quarkdrive-webdav   --state-file /etc/quarkdrive/state.json   --admin-addr 127.0
 - **WebDAV 端口**（`-p`）：只接受子账号登录（HTTP Basic Auth），按子账号映射到所属母账号的网盘目录
 - **管理端口**（`--admin-addr`，默认 `127.0.0.1:8081`）：管理面板 + REST API，需要 `Authorization: Bearer <admin-key>`
 - 打开 `http://<admin-addr>/` 即为管理面板：添加/删除母账号、更换 Cookie、给母账号分配子账号、切换只读/读写、启用/禁用、改密码
+- 子账号密码默认隐藏。管理员点击「显密」可查看当前密码，点击「隐藏」、切换到其他标签页或等待 30 秒后会重新隐藏。「复制密码」无需先显密；「复制连接」只复制地址和用户名。
+- 管理密钥可用于读取子账号明文密码，请妥善保管。远程访问管理面板时请使用 HTTPS。
 - 权限说明：
   - `readwrite`（读写）：可读写、上传、删除、复制、移动
   - `readonly`（只读）：所有写操作返回 403
@@ -186,8 +188,9 @@ quarkdrive-webdav   --state-file /etc/quarkdrive/state.json   --admin-addr 127.0
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/state` | 全部母账号 + 子账号（Cookie 脱敏） |
-| GET | `/api/users` | 子账号扁平列表 |
+| GET | `/api/state` | 全部母账号 + 子账号（Cookie 脱敏，不返回密码） |
+| GET | `/api/users` | 子账号扁平列表（不返回密码） |
+| GET | `/api/children/{id}/password` | 读取指定子账号的当前密码，返回 `{"password":"..."}`（禁止缓存） |
 | POST | `/api/masters` | 新增母账号 `{name, cookie}` |
 | PATCH | `/api/masters/{id}` | 改名称 / 换 Cookie / 启停 `{name?, cookie?, enabled?}` |
 | DELETE | `/api/masters/{id}` | 删除母账号（连带子账号） |

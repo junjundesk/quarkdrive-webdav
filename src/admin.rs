@@ -17,7 +17,7 @@ use hyper_util::server::conn::auto;
 use serde::Deserialize;
 use tracing::{error, info};
 
-use crate::accounts::{AccountRegistry, ChildAccount, Permission};
+use crate::accounts::{AccountRegistry, ChildAccount, MasterAccount, Permission};
 
 const ADMIN_UI_HTML: &str = include_str!("admin_ui.html");
 
@@ -91,12 +91,9 @@ impl AdminServer {
             // GET /api/state
             (Method::GET, ["api", "state"]) => {
                 let st = self.registry.snapshot();
-                // 返回给管理端时脱敏 cookie
-                let mut st = st;
-                for m in st.masters.iter_mut() {
-                    m.cookie = mask_cookie(&m.cookie);
-                }
-                json_ok(serde_json::to_value(st).unwrap_or_default())
+                // 持久化状态包含明文密码，列表只返回管理面板需要的字段。
+                let masters: Vec<_> = st.masters.iter().map(view_master).collect();
+                json_ok(serde_json::json!({"masters": masters}))
             }
             // GET /api/users  —— 所有子账号列表（扁平）
             (Method::GET, ["api", "users"]) => {
@@ -127,10 +124,7 @@ impl AdminServer {
                     Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
                 };
                 match self.registry.add_master(p.name, p.cookie) {
-                    Ok(m) => json_ok(serde_json::json!({
-                        "id": m.id, "name": m.name, "enabled": m.enabled,
-                        "cookie": mask_cookie(&m.cookie), "children": [],
-                    })),
+                    Ok(m) => json_ok(view_master(&m)),
                     Err(e) => json_err(StatusCode::BAD_REQUEST, &e.to_string()),
                 }
             }
@@ -170,6 +164,13 @@ impl AdminServer {
                     Err(e) => json_err(StatusCode::BAD_REQUEST, &e.to_string()),
                 }
             }
+            // GET /api/children/{id}/password
+            (Method::GET, ["api", "children", id, "password"]) => {
+                match self.registry.child_password(id) {
+                    Some(password) => json_ok(serde_json::json!({"password": password})),
+                    None => json_err(StatusCode::NOT_FOUND, "子账号不存在"),
+                }
+            }
             // PATCH /api/children/{id}
             (Method::PATCH, ["api", "children", id]) => {
                 let p: ChildPatch = match parse_body(&body) {
@@ -205,6 +206,17 @@ fn mask_cookie(c: &str) -> String {
     format!("{}...（共 {} 字节）", &c[..12], c.len())
 }
 
+fn view_master(m: &MasterAccount) -> serde_json::Value {
+    let children: Vec<_> = m.children.iter().map(view_child).collect();
+    serde_json::json!({
+        "id": m.id,
+        "name": m.name,
+        "enabled": m.enabled,
+        "cookie": mask_cookie(&m.cookie),
+        "children": children,
+    })
+}
+
 fn view_child(c: &ChildAccount) -> serde_json::Value {
     serde_json::json!({
         "id": c.id,
@@ -231,6 +243,7 @@ fn json_resp(code: StatusCode, body: &str) -> Response<Full<Bytes>> {
     Response::builder()
         .status(code)
         .header("Content-Type", "application/json; charset=utf-8")
+        .header("Cache-Control", "no-store")
         .body(Full::new(Bytes::from(body.to_string())))
         .unwrap()
 }
@@ -275,4 +288,23 @@ struct ChildPatch {
     permission: Option<Permission>,
     #[serde(default)]
     enabled: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn master_view_masks_cookie_and_omits_child_passwords() {
+        let master: MasterAccount = serde_json::from_value(serde_json::json!({
+            "id": "m1", "name": "test", "cookie": "key=secret",
+            "children": [{"id": "c1", "username": "alice", "password": "private"}],
+        }))
+        .unwrap();
+        let view = view_master(&master);
+        assert_eq!(view["cookie"], "***");
+        let child = &view["children"][0];
+        assert_eq!(child["username"], "alice");
+        assert!(child.get("password").is_none());
+    }
 }

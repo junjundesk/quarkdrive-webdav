@@ -221,6 +221,12 @@ impl AccountRegistry {
         self.state.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// 仅供管理端按需读取单个子账号的密码，不复制整个状态。
+    pub fn child_password(&self, child_id: &str) -> Option<String> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        st.find_child(child_id).map(|(_, c)| c.password.clone())
+    }
+
     fn persist(&self) -> Result<()> {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let text = serde_json::to_string_pretty(&*st)?;
@@ -601,6 +607,7 @@ mod tests {
         assert_eq!(st.masters[0].children[0].username, "alice");
         assert_eq!(st.masters[0].children[0].root, "/影视");
         assert_eq!(st.masters[0].children[0].permission, Permission::ReadOnly);
+        assert_eq!(reg2.child_password(&c.id).as_deref(), Some("pw1"));
         // 更新
         reg2.update_child(
             &c.id,
@@ -611,6 +618,7 @@ mod tests {
             Some(false),
         )
         .unwrap();
+        assert_eq!(reg2.child_password(&c.id).as_deref(), Some("pw2"));
         assert!(reg2.authenticate("alice", "pw1").is_none());
         // disabled → 不可认证
         assert!(reg2.authenticate("alice", "pw2").is_none());
@@ -619,6 +627,7 @@ mod tests {
         assert!(reg2.authenticate("alice", "pw2").is_some());
         // 删除
         reg2.delete_child(&c.id).unwrap();
+        assert!(reg2.child_password(&c.id).is_none());
         assert!(reg2.snapshot().masters[0].children.is_empty());
         reg2.delete_master(&m.id).unwrap();
         assert!(reg2.snapshot().masters.is_empty());

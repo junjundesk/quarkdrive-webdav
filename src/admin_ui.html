@@ -30,6 +30,9 @@
   .tag.off { background: #fee2e2; color: #991b1b; }
   .tag.ro { background: #e0e7ff; color: #3730a3; }
   .tag.rw { background: #fef3c7; color: #92400e; }
+  .children { overflow-x: auto; }
+  .password { white-space: nowrap; }
+  .password code { display: block; max-width: 15em; margin-bottom: 4px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
   table { width: 100%; border-collapse: collapse; margin-top: 10px; }
   th, td { text-align: left; padding: 7px 8px; font-size: 13px; border-bottom: 1px solid #f0f0f0; }
   th { color: #6b7280; font-weight: 500; }
@@ -87,20 +90,21 @@ const $ = (id) => document.getElementById(id);
 const WEBDAV_URLS = /*__WEBDAV_URLS__*/[];
 let state = null;
 
-function copyText(text) {
+async function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) {
     return navigator.clipboard.writeText(text);
   }
-  return new Promise((resolve, reject) => {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  try {
     ta.select();
-    try { document.execCommand('copy'); resolve(); } catch (e) { reject(e); }
-    document.body.removeChild(ta);
-  });
+    if (!document.execCommand('copy')) throw new Error('浏览器不允许复制');
+  } finally {
+    ta.remove();
+  }
 }
 
 function renderConnUrls() {
@@ -136,6 +140,61 @@ function copyConn(user) {
     .catch(() => msg('复制失败', false));
 }
 
+async function readPassword(cell) {
+  const id = encodeURIComponent(cell.dataset.id);
+  const { password } = await api('GET', '/api/children/' + id + '/password');
+  if (typeof password !== 'string') throw new Error('未获取到密码');
+  return password;
+}
+
+let revealed = null;
+
+function hidePassword() {
+  if (!revealed) return;
+  clearTimeout(revealed.timer);
+  revealed.output.textContent = '••••••';
+  revealed.button.textContent = '显密';
+  revealed = null;
+}
+
+async function togglePassword(button) {
+  const wasVisible = revealed?.button === button;
+  hidePassword();
+  if (wasVisible) return;
+
+  const cell = button.closest('.password');
+  const current = { button, output: cell.querySelector('code') };
+  revealed = current;
+  button.textContent = '隐藏';
+  try {
+    const password = await readPassword(cell);
+    if (revealed !== current) return; // 等待期间已隐藏或切换子账号
+    current.output.textContent = password;
+    current.timer = setTimeout(hidePassword, 30000);
+  } catch (e) {
+    if (revealed !== current) return;
+    hidePassword();
+    msg('读取密码失败：' + e.message, false);
+  }
+}
+
+async function copyPassword(button) {
+  button.disabled = true;
+  try {
+    const password = await readPassword(button.closest('.password'));
+    if (!button.isConnected || document.hidden) return;
+    await copyText(password);
+    msg('密码已复制', true);
+  } catch (e) {
+    msg('复制密码失败：' + e.message + '，可显密后手动复制', false);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+document.addEventListener('visibilitychange', () => { if (document.hidden) hidePassword(); });
+window.addEventListener('pagehide', hidePassword);
+
 function msg(text, ok) {
   const el = $('msg');
   el.className = 'msg ' + (ok ? 'ok' : 'err');
@@ -161,6 +220,7 @@ async function api(method, path, body) {
 }
 
 async function load() {
+  hidePassword();
   try {
     state = await api('GET', '/api/state');
     render();
@@ -183,6 +243,11 @@ function render() {
     const kids = m.children.map(c => `
       <tr>
         <td>${esc(c.username)}</td>
+        <td class="password" data-id="${esc(c.id)}">
+          <code translate="no">••••••</code>
+          <button class="small ghost" onclick="togglePassword(this)">显密</button>
+          <button class="small ghost" onclick="copyPassword(this)">复制密码</button>
+        </td>
         <td>${esc(c.root)}</td>
         <td><span class="tag ${c.permission === 'readonly' ? 'ro' : 'rw'}">${c.permission === 'readonly' ? '只读' : '读写'}</span></td>
         <td><span class="tag ${c.enabled ? 'on' : 'off'}">${c.enabled ? '启用' : '禁用'}</span></td>
@@ -209,10 +274,12 @@ function render() {
           </div>
         </div>
         ${m.children.length ? `
-        <table>
-          <thead><tr><th>子账号</th><th>可见根目录</th><th>权限</th><th>状态</th><th>操作</th></tr></thead>
-          <tbody>${kids}</tbody>
-        </table>` : '<div class="empty">还没有子账号</div>'}
+        <div class="children">
+          <table>
+            <thead><tr><th>子账号</th><th>密码</th><th>可见根目录</th><th>权限</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody>${kids}</tbody>
+          </table>
+        </div>` : '<div class="empty">还没有子账号</div>'}
         <div class="child-form row">
           <b style="font-size:13px">添加子账号：</b>
           <input id="u-${m.id}" placeholder="用户名" style="width:120px">
@@ -282,6 +349,7 @@ async function flipPerm(id, current) {
 }
 
 async function resetChildPw(id) {
+  hidePassword();
   const pw = prompt('输入新密码：');
   if (!pw || !pw.trim()) return;
   try { await api('PATCH', '/api/children/' + id, { password: pw.trim() }); msg('密码已更新', true); }
