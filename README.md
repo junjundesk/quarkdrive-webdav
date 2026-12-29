@@ -33,6 +33,80 @@ docker compose up -d
 
 两种方式都将账号数据保存在 Docker 数据卷中，默认仅允许本机访问。
 
+### 从旧镜像升级
+
+镜像在 2026-12 之后加了两个会**直接导致服务起不来**的变化。从旧镜像升级时必须一起改，
+否则容器会启动失败或立刻退出：
+
+**1. 容器内 `app` 用户的 uid 变了（100 → 10001）**
+
+旧镜像 `app` 是 uid 100，新镜像是 10001。数据目录如果还是旧属主，新进程没有权限读写
+`/data`（实测 `ls` / `cat` / `touch` 全部 `Permission denied`），state 读不了也写不回去。
+
+```bash
+chown -R 10001:10001 /path/to/data    # 改属主，文件内容不动
+```
+
+uid 100 在宿主机上通常是别的系统用户（实测是 `dhcpcd`）。这不影响它——我们只改数据目录
+的属主，不改系统用户。但如果 `/data` 里的东西还被别的服务以 uid 100 读，先确认一下。
+
+**2. 新镜像有 `ENTRYPOINT`，会吃掉 `command:`**
+
+```yaml
+# ✗ 旧写法：command: 会被当成参数传给 ENTRYPOINT，
+#    启动即报 `error: unrecognized subcommand '/bin/sh'`
+services:
+  webdav:
+    image: ghcr.io/junjundesk/quarkdrive-webdav:latest
+    command: ["/bin/sh", "-ec", "..."]
+
+# ✓ 新写法：用 entrypoint: 整体覆盖
+services:
+  webdav:
+    image: ghcr.io/junjundesk/quarkdrive-webdav:latest
+    entrypoint: ["/bin/sh", "-ec", "..."]
+```
+
+新镜像的 `ENTRYPOINT` 是
+`/bin/sh -c "crond && exec su-exec app:app quarkdrive-webdav \"$@\"" --`。
+它已经处理了 cron 和降权，只有需要**从 secrets 文件读 `ADMIN_KEY`**（而不是从环境变量）
+时才需要覆盖它——这时把 `crond` 和 `su-exec app:app` 也一起写上。
+
+**升级步骤**
+
+```bash
+# 1. 备份 state 和 compose
+cp -a data/state.json compose.yaml /path/to/backup/
+
+# 2. 拉新镜像，确认 revision 是你要的 commit
+docker pull ghcr.io/junjundesk/quarkdrive-webdav:latest
+docker image inspect ghcr.io/junjundesk/quarkdrive-webdav:latest \
+  --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+
+# 3. 改 compose（entrypoint:）+ 改数据目录属主
+chown -R 10001:10001 data
+
+# 4. 先用一个临时 project 演练，不碰生产：
+#    复制 compose.yaml，把 image: 改成新 tag、command: 改成 entrypoint:、
+#    去掉 ports: 和 container_name:，数据目录指向 state.json 的副本，
+#    然后 up -d --no-build，确认能 healthy、能读 state、未认证 401。
+
+# 5. 切换
+docker compose up -d --no-build
+
+# 6. 验证（管理面板 200 / WebDAV 未认证 401 / 上传后立刻 GET 能读到）
+curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/     # 200
+curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/     # 401
+```
+
+**回退**：旧镜像 tag 留着就能直接回退——`docker compose up -d` 之前把
+`image:` 改回旧 tag，并把数据目录属主改回 100。
+
+**不要在服务器上编译。** 镜像由 GitHub Actions 构建并推到 GHCR（`push` 到默认分支或
+手动触发 `Docker` workflow），服务器只需要 `docker pull`。在服务器上跑 `cargo build`
+会拉 1.3 GB 的 Rust 工具链镜像外加几百 MB 的 `target/`，而且编译出的二进制和 CI 验证过
+的不是同一个。
+
 ## 源码运行（可选）
 
 安装 [Rust](https://rustup.rs/) 并设置 `ADMIN_KEY` 后，在仓库根目录运行：
@@ -55,7 +129,7 @@ cargo run --release -- --host 127.0.0.1 --state-file "$HOME/.quarkdrive-webdav.j
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--upload-mode` / `UPLOAD_MODE` | `stream` | `stream` = 边收边传；`buffer` = 全量写临时文件后再传（旧行为） |
-| `--upload-concurrency` / `UPLOAD_CONCURRENCY` | `0` | 分片并发数。**0 = 串行**，上限 8。并发目前不可用，见下 |
+| `--upload-concurrency` / `UPLOAD_CONCURRENCY` | `0` | 分片并发数。**0 = 串行**，上限 8。并发目前不可用，见上 |
 | `--skip-upload-same-size` | 关 | 大小相同就整文件跳过 |
 | `--upload-wait-timeout` / `UPLOAD_WAIT_TIMEOUT` | `280` | 只对 `buffer` 模式生效：超过这个秒数就先回客户端，后台继续传 |
 
