@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info};
 
 use crate::drive::{DriveConfig, QuarkDrive};
-use crate::vfs::QuarkDriveFileSystem;
+use crate::vfs::{QuarkDriveFileSystem, UploadMode};
 use crate::webdav::UserRuntime;
 
 fn default_root() -> String {
@@ -123,6 +123,8 @@ pub struct RuntimeFactory {
     pub auto_index: bool,
     pub redirect: bool,
     pub strip_prefix: Option<String>,
+    pub upload_mode: UploadMode,
+    pub upload_concurrency: usize,
 }
 
 impl RuntimeFactory {
@@ -154,6 +156,8 @@ impl RuntimeFactory {
             .set_skip_upload_same_size(self.skip_upload_same_size)
             .set_prefer_http_download(self.prefer_http_download)
             .set_upload_wait_timeout(self.upload_wait_timeout)
+            .set_upload_mode(self.upload_mode)
+            .set_upload_concurrency(self.upload_concurrency)
             .set_chunk_cache_bytes(self.chunk_cache_mb * 1024 * 1024);
         let mut builder = DavHandler::builder()
             .filesystem(Box::new(fs.clone()))
@@ -557,6 +561,8 @@ mod tests {
             auto_index: false,
             redirect: false,
             strip_prefix: None,
+            upload_mode: UploadMode::Stream,
+            upload_concurrency: 0,
         }
     }
 

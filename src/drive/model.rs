@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize, Deserializer};
 
 /// Custom deserializer for file_name that HTML-unescapes the value
@@ -174,7 +175,9 @@ pub struct UpPartMethodRequest {
     pub obj_key: String,
     pub part_number: u32,
     pub upload_id: String,
-    pub part_bytes: Vec<u8>,
+    /// 分片内容。`Bytes` 而不是 `Vec<u8>`：流式上传时直接把 `BytesMut::split().freeze()`
+    /// 交过来，零拷贝；重试时 `clone()` 也只是原子计数加一。
+    pub part_bytes: Bytes,
 }
 
 

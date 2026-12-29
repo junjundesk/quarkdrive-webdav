@@ -1,7 +1,7 @@
 use std::fmt::{Debug, Formatter};
 use std::io::{SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -20,7 +20,6 @@ use crate::{
     cache::Cache,
     drive::{QuarkDrive, QuarkFile},
 };
-use bytes::BufMut;
 
 use md5::Context as Md5Context;
 use sha1::Sha1;
@@ -28,6 +27,8 @@ use tokio::io::AsyncWriteExt;
 
 use sha1::Digest;
 use tokio::fs::File;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::drive::model::{Callback, UpAuthAndCommitRequest, UpPartMethodRequest};
 use tokio::io::AsyncReadExt;
@@ -47,6 +48,100 @@ pub struct QuarkDriveFileSystem {
     skip_upload_same_size: bool,
     prefer_http_download: bool,
     upload_wait_timeout: u64,
+    upload_mode: UploadMode,
+    upload_concurrency: usize,
+}
+
+/// 上传路径的选择。
+///
+/// `Stream` = 边收边传：客户端的 body 还在发，分片就已经在往夸克 OSS 上传了，全程
+/// 不碰本地磁盘。前提是知道总大小（dav-server 会把 `Content-Length` /
+/// macOS 的 `X-Expected-Entity-Length` 填进 `OpenOptions::size`），否则自动退回
+/// `Buffer`。
+///
+/// `Buffer` = 旧行为：全量写临时文件，flush 时再从磁盘读回来传。chunked 传输
+/// （没有 Content-Length）的客户端只能走这条。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadMode {
+    Stream,
+    Buffer,
+}
+
+impl UploadMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stream" | "streaming" => Some(UploadMode::Stream),
+            "buffer" | "buffered" | "temp" => Some(UploadMode::Buffer),
+            _ => None,
+        }
+    }
+}
+
+/// 单个分片的大小上下限。夸克会在 `up_pre` 的 metadata 里给一个 `part_size`，
+/// 我们优先用它；给出的值离谱时就夹到这个区间里——OSS 允许客户端自己定分片大小
+/// （除最后一片外每片 ≥ 100KB），所以夹一下不会破坏 multipart 契约。
+const MIN_PART_SIZE: usize = 1024 * 1024;
+const MAX_PART_SIZE: usize = 64 * 1024 * 1024;
+
+/// 流式上传在途分片的内存硬上限。并发度会被压到 `MAX_INFLIGHT / part_size`，
+/// 至少保留 1——小内存机器上不能因为一个 64MB 分片 × 8 并发就吃掉半个 G。
+const MAX_INFLIGHT_BYTES: usize = 256 * 1024 * 1024;
+
+/// 后端没给 `part_thread` 时的默认分片并发。和下载侧的 `AHEAD` 同源：夸克按**连接**
+/// 限速，单流 ~10 Mbps，4 并发实测能到 300 Mbps（见 prefetch.rs 文件头）。
+const DEFAULT_PART_CONCURRENCY: usize = 4;
+/// 并发上限。下载侧实测 8 并发反而掉速，上传同样别贪。
+const MAX_PART_CONCURRENCY: usize = 8;
+
+/// 全局在途分片上传数上限（跨所有连接 / 所有文件）。
+///
+/// 多个客户端同时传文件时，每个连接自己都想开满并发。这个信号量是兜底：不管外面
+/// 有多少个上传在跑，同时真正在打夸克 OSS 的 PUT 不超过这个数，免得把账号推进限流档。
+fn upload_slots() -> &'static Semaphore {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| Semaphore::new(MAX_PART_CONCURRENCY * 2))
+}
+
+/// 由总大小 + 后端给的分片大小，算出实际用的 `(分片大小, 分片数)`。
+///
+/// 后端给的值离谱（0、或者大到能把内存吃光）时夹到 `[MIN_PART_SIZE, MAX_PART_SIZE]`。
+/// OSS 允许客户端自定分片大小（除最后一片外每片 ≥ 100KB），所以夹取不破坏 multipart 契约。
+fn plan_parts(total: u64, given: u64) -> (usize, u64) {
+    let given = given as usize;
+    let part_size = if given < MIN_PART_SIZE || given > MAX_PART_SIZE {
+        let clamped = given.clamp(MIN_PART_SIZE, MAX_PART_SIZE);
+        warn!(given, used = clamped, "part_size out of expected range, clamped");
+        clamped
+    } else {
+        given
+    };
+    // 0 字节文件也要传一个空分片，否则 commit 阶段没有 Part 可引用
+    let part_count = if total == 0 {
+        1
+    } else {
+        total.div_ceil(part_size as u64)
+    };
+    (part_size, part_count)
+}
+
+/// 算出分片并发度：显式配置 > 后端建议 > 默认值，再被内存上界压一道。
+fn plan_concurrency(configured: usize, part_thread: u32, part_size: usize) -> usize {
+    let mut concurrency = if configured > 0 {
+        configured
+    } else if part_thread > 0 {
+        part_thread as usize
+    } else {
+        DEFAULT_PART_CONCURRENCY
+    };
+    concurrency = concurrency.clamp(1, MAX_PART_CONCURRENCY);
+    if part_size > 0 {
+        let by_mem = (MAX_INFLIGHT_BYTES / part_size).max(1);
+        if concurrency > by_mem {
+            warn!(concurrency, by_mem, part_size, "upload concurrency limited by memory budget");
+            concurrency = by_mem;
+        }
+    }
+    concurrency
 }
 
 impl QuarkDriveFileSystem {
@@ -71,6 +166,8 @@ impl QuarkDriveFileSystem {
             skip_upload_same_size: false,
             prefer_http_download: false,
             upload_wait_timeout: 280,
+            upload_mode: UploadMode::Stream,
+            upload_concurrency: 0,
         })
     }
 
@@ -110,6 +207,17 @@ impl QuarkDriveFileSystem {
 
     pub fn set_upload_wait_timeout(&mut self, upload_wait_timeout: u64) -> &mut Self {
         self.upload_wait_timeout = upload_wait_timeout;
+        self
+    }
+
+    pub fn set_upload_mode(&mut self, mode: UploadMode) -> &mut Self {
+        self.upload_mode = mode;
+        self
+    }
+
+    /// 0 = 自动（用夸克 `up_pre` 返回的 `part_thread`，缺失时取默认值）。
+    pub fn set_upload_concurrency(&mut self, concurrency: usize) -> &mut Self {
+        self.upload_concurrency = concurrency;
         self
     }
     fn list_uploading_files(&self, parent_file_path: &str) -> Vec<QuarkFile> {
@@ -329,6 +437,15 @@ impl DavFileSystem for QuarkDriveFileSystem {
                 }
             });
 
+            // 边收边传的两个前提，dav-server 都已经给我们了：
+            //   * `size` —— handle_put 会把 Content-Length（或 macOS 的
+            //     X-Expected-Entity-Length）填进来，`up_pre` 要这个值才能开分片任务；
+            //   * `truncate` —— 只有整文件覆盖写才成立。带 Content-Range 的 PUT / PATCH
+            //     会先 seek 到中间再写，流式从头传会把文件写坏。
+            // 缺任何一个都退回“落盘再传”。
+            let declared_size = options.size;
+            let allow_stream = options.write && options.truncate && !options.append;
+
             #[cfg(feature = "local_upload_hash")]
             if options.write && path.is_file() && sha1.is_none() {
                 if let Ok((_, sha1_val)) = calc_md5_sha1(&path) {
@@ -349,7 +466,9 @@ impl DavFileSystem for QuarkDriveFileSystem {
                     parent_path.to_path_buf(),
                     // Always start at 0: consume_buf() accumulates the actual bytes written
                     0u64,
-                    sha1,
+                    declared_size,
+                    allow_stream,
+                    false,
                 )
             } else if options.write && (options.create || options.create_new) {
                 if self.read_only {
@@ -391,10 +510,11 @@ impl DavFileSystem for QuarkDriveFileSystem {
                     parent_file.fid,
                     parent_path.to_path_buf(),
                    // size.unwrap_or(0),
-                    // The client will not provide the size of large files,
-                    // So the size is calculated uniformly by the post program
+                    // 累加值从 0 开始：落盘模式下实际写了多少就是多少
                     0u64,
-                    sha1,
+                    declared_size,
+                    allow_stream,
+                    true,
                 )
             } else {
                 return Err(FsError::NotFound);
@@ -716,13 +836,10 @@ impl DavFileSystem for QuarkDriveFileSystem {
 #[derive(Debug, Clone)]
 struct UploadState {
     size: u64,
-    buffer: BytesMut,
     chunk_count: u64,
     chunk_size: u64,
-    chunk: u64,
     upload_id: String,
     upload_url: String,
-    sha1: Option<String>,
     task_id: String,
     temp_file_path: String,
     is_finished: bool,
@@ -740,13 +857,10 @@ impl Default for UploadState {
     fn default() -> Self {
         Self {
             size: 0,
-            buffer: BytesMut::new(),
             chunk_count: 0,
             chunk_size: 0,
-            chunk: 1,
             upload_id: String::new(),
             upload_url: "".to_string(),
-            sha1: None,
             task_id: "".to_string(),
             temp_file_path: "".to_string(),
             is_finished: false,
@@ -761,6 +875,319 @@ impl Default for UploadState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 边收边传（流式上传）
+//
+// ## 为什么
+//
+// 原来的路径是「客户端发完 → 全量落盘 → 从磁盘读回来 → 逐片串行传夸克」。两个问题：
+//
+//   1. 数据过两次（网络 → 磁盘 → 网络），而且两条链路**不重叠**：总耗时是
+//      T(客户端发) + T(夸克收)，不是 max()。
+//   2. 分片串行。夸克是按**连接**限速的——下载侧实测单流 ~10 Mbps、4 并发 303 Mbps
+//      （见 prefetch.rs 文件头）。上传走同一条 OSS 通道，串行 PUT 正好落在被惩罚那一档。
+//
+// ## 形状
+//
+// `up_pre` 只依赖「文件名 + 总大小 + 父目录」，总大小从 `Content-Length` 就能拿到，
+// 所以**第一个字节到达之前**就能开出分片任务。之后每攒满一个 `part_size` 就扔给
+// 后台任务，攒的同时下一片继续攒——客户端还在发，夸克已经在收。
+//
+// ## 两个必须遵守的约束
+//
+//   * **背压**。分片槽位（`Semaphore`）在 `dispatch` 里 await：夸克收得比客户端发得
+//     慢时，`write_buf` 就不返回，dav-server 自然停止读 body。内存上界 =
+//     并发数 × part_size，而不是整个文件。
+//   * **旧文件最后删**。覆盖写时旧文件在**所有分片都落到 OSS 之后**才删。客户端中途
+//     断线 = 旧文件完好，而不是两头空。
+// ---------------------------------------------------------------------------
+
+/// 单个分片任务的结果。
+enum PartOutcome {
+    Etag(String),
+    /// 后端在某个分片上就返回了 "finish"（旧代码里的特殊分支）：整体提前完成，不用 commit。
+    Finished,
+}
+
+/// 分片上传需要的、可以跨任务克隆的上下文。
+#[derive(Clone)]
+struct PartContext {
+    auth_info: String,
+    task_id: String,
+    upload_id: String,
+    upload_url: String,
+    bucket: String,
+    obj_key: String,
+    mime_type: String,
+}
+
+/// 一个分片要试几次（含重新换签名）。
+const PART_TASK_ATTEMPTS: u32 = 3;
+
+/// 传一个分片：先找夸克换一个 OSS 签名，再 PUT。
+///
+/// auth + PUT **一起**重试：签名绑定了 `x-oss-date`，拿旧签名重试 PUT 没意义。
+async fn upload_one_part(
+    drive: &QuarkDrive,
+    ctx: &PartContext,
+    part_number: u32,
+    bytes: Bytes,
+) -> Result<PartOutcome, anyhow::Error> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..PART_TASK_ATTEMPTS {
+        if attempt > 0 {
+            let backoff = std::time::Duration::from_millis(500 * (1u64 << attempt));
+            warn!(part_number, attempt, "part upload retry after {:?}", backoff);
+            tokio::time::sleep(backoff).await;
+        }
+
+        let utc_time = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let auth_meta = drive
+            .up_part_auth_meta(
+                &ctx.mime_type,
+                &utc_time,
+                &ctx.bucket,
+                &ctx.obj_key,
+                part_number,
+                &ctx.upload_id,
+            )
+            .await?;
+        let auth_res = drive.auth(&ctx.auth_info, &auth_meta, &ctx.task_id).await?;
+
+        let res = drive
+            .up_part(UpPartMethodRequest {
+                auth_key: auth_res.data.auth_key,
+                mime_type: ctx.mime_type.clone(),
+                utc_time,
+                bucket: ctx.bucket.clone(),
+                upload_url: ctx.upload_url.clone(),
+                obj_key: ctx.obj_key.clone(),
+                part_number,
+                upload_id: ctx.upload_id.clone(),
+                part_bytes: bytes.clone(),
+            })
+            .await;
+
+        match res {
+            Ok(Some(etag)) if etag == "finish" => return Ok(PartOutcome::Finished),
+            Ok(Some(etag)) => return Ok(PartOutcome::Etag(etag)),
+            // 204 拿不到 ETag，commit 时没法引用这一片，只能当失败重试
+            Ok(None) => {
+                last_err = Some(anyhow::anyhow!(
+                    "part {} returned 204 without Etag",
+                    part_number
+                ));
+            }
+            Err(err) => {
+                debug!(part_number, error = %err, "part upload attempt failed");
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("part {} upload failed", part_number)))
+}
+
+/// 一次流式上传的全部状态。
+struct StreamUpload {
+    ctx: PartContext,
+    callback: Callback,
+    part_size: usize,
+    /// `Content-Length` 给出的总大小。
+    total: u64,
+    received: u64,
+    next_part: u32,
+    part_buf: BytesMut,
+    etags: Vec<Option<String>>,
+    inflight: JoinSet<(u32, Result<PartOutcome, String>)>,
+    /// 本次上传的分片并发槽位。`dispatch` 里 await 它——这就是背压。
+    slots: Arc<Semaphore>,
+    /// 覆盖写时的旧文件。**所有分片都安全落到 OSS 之后**才删。
+    old_fid: Option<String>,
+    /// 只收不传：`up_pre` 就秒传了，或 `--skip-upload-same-size` 生效。
+    /// body 仍然必须读完，否则 dav-server 会判 premature EOF 回 400。
+    discard: bool,
+    /// `up_pre` 阶段就秒传了，不需要再 commit。
+    instant: bool,
+    /// 某个分片返回了 "finish"，整体提前完成。
+    early_finish: bool,
+}
+
+impl StreamUpload {
+    /// 一个「只收不传」的占位状态。`ctx` 带着 task_id / obj_key，收尾时还要用它们
+    /// 调一次 `finish` 把任务关掉。
+    fn discarding(
+        total: u64,
+        old_fid: Option<String>,
+        instant: bool,
+        ctx: PartContext,
+    ) -> Self {
+        Self {
+            ctx,
+            callback: Callback {
+                callback_url: String::new(),
+                callback_body: String::new(),
+            },
+            part_size: usize::MAX,
+            total,
+            received: 0,
+            next_part: 1,
+            part_buf: BytesMut::new(),
+            etags: Vec::new(),
+            inflight: JoinSet::new(),
+            slots: Arc::new(Semaphore::new(1)),
+            old_fid,
+            discard: true,
+            instant,
+            early_finish: false,
+        }
+    }
+
+    /// 发一个分片。**槽位满了就在这里 await**，从而把背压传回客户端。
+    async fn dispatch(&mut self, drive: &QuarkDrive, bytes: Bytes) -> Result<(), FsError> {
+        let permit = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| FsError::GeneralFailure)?;
+        let part_number = self.next_part;
+        self.next_part += 1;
+
+        let ctx = self.ctx.clone();
+        let drive = drive.clone();
+        self.inflight.spawn(async move {
+            // 全局槽位：跨连接 / 跨文件限流，免得多个客户端同时传时把账号打进限流档
+            let _global = upload_slots().acquire().await.ok();
+            // 本次上传的槽位：任务结束才归还
+            let _permit = permit;
+            let res = upload_one_part(&drive, &ctx, part_number, bytes)
+                .await
+                .map_err(|e| e.to_string());
+            (part_number, res)
+        });
+        Ok(())
+    }
+
+    /// 收已经跑完的分片任务（不等待）。
+    fn reap(&mut self) -> Result<(), FsError> {
+        while let Some(joined) = self.inflight.try_join_next() {
+            self.record(joined)?;
+        }
+        Ok(())
+    }
+
+    /// 等所有在途分片结束。
+    async fn drain(&mut self) -> Result<(), FsError> {
+        while let Some(joined) = self.inflight.join_next().await {
+            self.record(joined)?;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        joined: Result<(u32, Result<PartOutcome, String>), tokio::task::JoinError>,
+    ) -> Result<(), FsError> {
+        record_part(&mut self.etags, &mut self.early_finish, joined)
+    }
+}
+
+/// 记下一个分片任务的结果。流式和落盘两条路径共用。
+fn record_part(
+    etags: &mut [Option<String>],
+    early_finish: &mut bool,
+    joined: Result<(u32, Result<PartOutcome, String>), tokio::task::JoinError>,
+) -> Result<(), FsError> {
+    let (part_number, res) = joined.map_err(|err| {
+        error!(error = %err, "part task panicked or was cancelled");
+        FsError::GeneralFailure
+    })?;
+    match res {
+        Ok(PartOutcome::Etag(etag)) => {
+            let idx = (part_number - 1) as usize;
+            if idx >= etags.len() {
+                error!(part_number, parts = etags.len(), "part number out of range");
+                return Err(FsError::GeneralFailure);
+            }
+            etags[idx] = Some(etag);
+        }
+        Ok(PartOutcome::Finished) => {
+            info!(part_number, "backend finished upload early");
+            *early_finish = true;
+        }
+        Err(err) => {
+            error!(part_number, error = %err, "part upload failed");
+            return Err(FsError::GeneralFailure);
+        }
+    }
+    Ok(())
+}
+
+/// 上传结束后的收尾：删临时文件、删占位、失效目录缓存。
+///
+/// 目录缓存失效两次：立即一次 + 后台 2 秒后一次。夸克的目录接口有延迟，紧跟在 PUT
+/// 后面的 PROPFIND 可能还读到旧列表；而两次都不阻塞 PUT 的响应（旧实现是在
+/// flush 里硬等 2 秒）。
+async fn finish_upload_cleanup(
+    fs: QuarkDriveFileSystem,
+    parent_path: String,
+    file_name: String,
+    parent_dir: PathBuf,
+    temp_path: Option<String>,
+) {
+    if let Some(temp_path) = temp_path {
+        if tokio::fs::metadata(&temp_path).await.is_ok() {
+            if let Err(err) = tokio::fs::remove_file(&temp_path).await {
+                error!(path = %temp_path, error = %err, "remove temp file failed");
+            }
+        }
+    }
+    fs.remove_uploading_file(&parent_path, &file_name);
+    fs.dir_cache.invalidate(parent_dir.as_path()).await;
+
+    let dir = parent_dir.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        fs.dir_cache.invalidate(dir.as_path()).await;
+    });
+}
+
+/// 本次 PUT 实际走的那条路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMode {
+    /// 还没写过任何字节。
+    Undecided,
+    Stream,
+    Buffer,
+}
+
+/// 落盘模式的临时文件路径。
+///
+/// 文件名来自客户端 / 网盘 API，直接拼进 `/tmp` 里不安全：带 `/` 会写到别的目录去。
+/// 这里只留一个无害的后缀，**冲突靠时间戳 + 进程内计数器避开**（两个客户端同时传
+/// 同名文件时，时间戳到毫秒仍然可能撞）。
+fn temp_file_path(file_name: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let mut safe = String::with_capacity(file_name.len().min(64));
+    for ch in file_name.chars().take(64) {
+        // 只保留可见字符；分隔符、控制字符一律换成下划线
+        if ch.is_control() || ch == '/' || ch == '\\' || ch == ':' {
+            safe.push('_');
+        } else {
+            safe.push(ch);
+        }
+    }
+    format!("/tmp/qdav_{}_{}_{}", ts, seq, safe)
+}
+
 struct QuarkDavFile {
     fs: QuarkDriveFileSystem,
     file: QuarkFile,
@@ -768,6 +1195,18 @@ struct QuarkDavFile {
     parent_dir: PathBuf,
     current_pos: u64,
     upload_state: UploadState,
+    mode: ActiveMode,
+    /// `Content-Length`（或 macOS 的 `X-Expected-Entity-Length`）。
+    declared_size: Option<u64>,
+    /// 整文件覆盖写才允许流式。
+    allow_stream: bool,
+    /// open() 里往 `fs.uploading` 推了占位——只有这条句柄有权删它。
+    owns_placeholder: bool,
+    /// 流式上传状态。`Some` 当且仅当 `mode == ActiveMode::Stream`。
+    stream: Option<StreamUpload>,
+    /// 落盘模式的临时文件句柄。**整个上传期间只开一次**——旧实现每个 body frame
+    /// （hyper 一帧只有 8~64 KB）都 open + append + close 一次。
+    temp_file: Option<File>,
     http_download: bool,
     /// 滑动窗口预取器。见 prefetch.rs——单流被夸克压在 10 Mbps，并发能到 300。
     prefetch: Option<crate::prefetch::Prefetcher>,
@@ -781,8 +1220,30 @@ impl Debug for QuarkDavFile {
             .field("file", &self.file)
             .field("parent_file_id", &self.parent_file_id)
             .field("current_pos", &self.current_pos)
+            .field("mode", &self.mode)
+            .field("declared_size", &self.declared_size)
             .field("upload_state", &self.upload_state)
+            .field(
+                "stream",
+                &self
+                    .stream
+                    .as_ref()
+                    .map(|s| (s.total, s.received, s.next_part, s.discard)),
+            )
             .finish()
+    }
+}
+
+impl Drop for QuarkDavFile {
+    fn drop(&mut self) {
+        // 客户端断线 / 出错时 dav-server 直接丢句柄，不调 flush。占位必须在这里收掉，
+        // 否则 uploading 表里会永远留着一个并不存在的文件，PROPFIND 一直能看到它。
+        if !self.owns_placeholder {
+            return;
+        }
+        if let Some(parent_path) = self.file.parent_path.as_ref() {
+            self.fs.remove_uploading_file(parent_path, &self.file.file_name);
+        }
     }
 }
 
@@ -794,7 +1255,9 @@ impl QuarkDavFile {
         parent_file_id: String,
         parent_dir: PathBuf,
         size: u64,
-        sha1: Option<String>,
+        declared_size: Option<u64>,
+        allow_stream: bool,
+        owns_placeholder: bool,
     ) -> Self {
         Self {
             fs,
@@ -805,28 +1268,464 @@ impl QuarkDavFile {
             prefetch: None,
             upload_state: UploadState {
                 size,
-                sha1,
                 ..Default::default()
             },
+            mode: ActiveMode::Undecided,
+            declared_size,
+            allow_stream,
+            owns_placeholder,
+            stream: None,
+            temp_file: None,
             http_download: false,
             md5_ctx: Md5Context::new(),
             sha1_ctx: Sha1::default(),
         }
     }
 
-    async fn prepare_for_upload(&mut self) -> Result<bool, FsError> {
-        if self.upload_state.is_finished {
-            return Ok(false);
+    fn stream_eligible(&self) -> bool {
+        self.fs.upload_mode == UploadMode::Stream
+            && self.allow_stream
+            && self.declared_size.is_some()
+    }
+
+    /// 第一次写入时调用：选定路径。流式走不通（拿不到分片大小等）就自动退回落盘。
+    async fn start_upload(&mut self) -> Result<(), FsError> {
+        if self.mode != ActiveMode::Undecided {
+            return Ok(());
         }
-        if !self.upload_state.is_uploading {
-            self.upload_state.is_uploading = true;
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis();
-            self.upload_state.temp_file_path = format!("/tmp/{}_{}", timestamp, self.file.file_name);
+        if self.stream_eligible() {
+            match self.stream_start().await {
+                Ok(true) => {
+                    self.mode = ActiveMode::Stream;
+                    return Ok(());
+                }
+                Ok(false) => {
+                    warn!(file_name = %self.file.file_name, "streaming unavailable, falling back to buffered upload");
+                }
+                Err(err) => return Err(err),
+            }
         }
+        self.buffer_start().await?;
+        self.mode = ActiveMode::Buffer;
+        Ok(())
+    }
+
+    /// 落盘模式的准备：建临时文件路径并打开句柄。
+    async fn buffer_start(&mut self) -> Result<(), FsError> {
+        if self.temp_file.is_some() {
+            return Ok(());
+        }
+        self.upload_state.is_uploading = true;
+        let temp_path = temp_file_path(&self.file.file_name);
+        if let Some(parent) = Path::new(&temp_path).parent() {
+            if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                error!(error = %err, path = %parent.display(), "create temp dir failed");
+            }
+        }
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temp_path)
+            .await
+            .map_err(|err| {
+                error!(file_name = %self.file.file_name, error = %err, "open temp file failed");
+                FsError::GeneralFailure
+            })?;
+        self.upload_state.temp_file_path = temp_path;
+        self.temp_file = Some(file);
+        Ok(())
+    }
+
+    /// 开一次流式上传。返回 `Ok(false)` 表示这条路走不通，调用方应退回落盘。
+    async fn stream_start(&mut self) -> Result<bool, FsError> {
+        let total = self.declared_size.unwrap_or(0);
+        let old_fid = if self.file.fid.is_empty() {
+            None
+        } else {
+            Some(self.file.fid.clone())
+        };
+
+        // 大小相同就整文件跳过。内容一个字节都不传，但 body 必须读完。
+        if self.fs.skip_upload_same_size && old_fid.is_some() && self.file.size == total {
+            info!(file_name = %self.file.file_name, size = total, "skip uploading: same size");
+            self.stream = Some(StreamUpload::discarding(
+                total,
+                old_fid,
+                false,
+                PartContext {
+                    auth_info: String::new(),
+                    task_id: String::new(),
+                    upload_id: String::new(),
+                    upload_url: String::new(),
+                    bucket: String::new(),
+                    obj_key: String::new(),
+                    mime_type: String::new(),
+                },
+            ));
+            return Ok(true);
+        }
+
+        let res = self
+            .fs
+            .drive
+            .up_pre(&self.file.file_name, total, &self.parent_file_id)
+            .await
+            .map_err(|err| {
+                error!(file_name = %self.file.file_name, error = %err, "create file with proof failed");
+                FsError::GeneralFailure
+            })?;
+
+        if res.data.finish {
+            // 秒传：up_pre 阶段就命中了
+            info!(file_name = %self.file.file_name, "instant upload: hit at up_pre");
+            self.file.fid = res.data.fid.clone();
+            self.stream = Some(StreamUpload::discarding(
+                total,
+                old_fid,
+                true,
+                PartContext {
+                    auth_info: res.data.auth_info,
+                    task_id: res.data.task_id,
+                    upload_id: String::new(),
+                    upload_url: String::new(),
+                    bucket: res.data.bucket,
+                    obj_key: res.data.obj_key,
+                    mime_type: res.data.format_type,
+                },
+            ));
+            return Ok(true);
+        }
+
+        let Some(upload_id) = res.data.upload_id else {
+            error!(file_name = %self.file.file_name, "up_pre returned no upload_id");
+            return Err(FsError::GeneralFailure);
+        };
+
+        // 分片大小：优先用后端给的，离谱就夹到安全区间（OSS 允许客户端自定分片大小）
+        let (part_size, part_count) = plan_parts(total, res.metadata.part_size);
+        let concurrency = plan_concurrency(
+            self.fs.upload_concurrency,
+            res.metadata.part_thread,
+            part_size,
+        );
+
+        let mime_type = if res.data.format_type.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            res.data.format_type.clone()
+        };
+        let upload_url = res
+            .data
+            .upload_url
+            .strip_prefix("https://")
+            .or_else(|| res.data.upload_url.strip_prefix("http://"))
+            .unwrap_or(&res.data.upload_url)
+            .to_string();
+
+        debug!(
+            file_name = %self.file.file_name,
+            total,
+            part_size,
+            part_count,
+            concurrency,
+            "streaming upload started"
+        );
+
+        self.file.fid = res.data.fid.clone();
+        self.stream = Some(StreamUpload {
+            ctx: PartContext {
+                auth_info: res.data.auth_info,
+                task_id: res.data.task_id,
+                upload_id,
+                upload_url,
+                bucket: res.data.bucket,
+                obj_key: res.data.obj_key,
+                mime_type,
+            },
+            callback: res.data.callback,
+            part_size,
+            total,
+            received: 0,
+            next_part: 1,
+            part_buf: BytesMut::with_capacity(part_size),
+            etags: vec![None; part_count as usize],
+            inflight: JoinSet::new(),
+            slots: Arc::new(Semaphore::new(concurrency)),
+            old_fid,
+            discard: false,
+            instant: false,
+            early_finish: false,
+        });
         Ok(true)
+    }
+
+    /// 流式写入：把收到的字节攒成分片，攒满就发出去。
+    async fn stream_write(&mut self, bytes: Bytes) -> Result<(), FsError> {
+        let QuarkDavFile {
+            stream,
+            md5_ctx,
+            sha1_ctx,
+            fs,
+            ..
+        } = self;
+        let st = stream.as_mut().expect("stream state missing");
+        st.received += bytes.len() as u64;
+        if st.discard {
+            return Ok(());
+        }
+        md5_ctx.consume(&bytes);
+        sha1_ctx.update(&bytes);
+        st.part_buf.extend_from_slice(&bytes);
+        while st.part_buf.len() >= st.part_size {
+            let part = st.part_buf.split_to(st.part_size).freeze();
+            st.dispatch(&fs.drive, part).await?;
+        }
+        // 收掉已经跑完的任务：早发现失败，也早释放内存
+        st.reap()?;
+        Ok(())
+    }
+
+    /// 落盘写入：追加到临时文件，同时更新哈希。
+    async fn buffer_write(&mut self, bytes: Bytes) -> Result<(), FsError> {
+        if self.upload_state.is_finished {
+            return Ok(());
+        }
+        if self.temp_file.is_none() {
+            self.buffer_start().await?;
+        }
+        let file = self.temp_file.as_mut().ok_or(FsError::GeneralFailure)?;
+        file.write_all(&bytes).await.map_err(|err| {
+            error!(file_name = %self.file.file_name, error = %err, "write to temp file failed");
+            FsError::GeneralFailure
+        })?;
+        self.md5_ctx.consume(&bytes);
+        self.sha1_ctx.update(&bytes);
+        self.upload_state.size += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// 写入的统一入口。首次写入时选路。
+    async fn on_write(&mut self, bytes: Bytes) -> Result<(), FsError> {
+        if self.mode == ActiveMode::Undecided {
+            self.start_upload().await?;
+        }
+        let res = match self.mode {
+            ActiveMode::Stream => self.stream_write(bytes).await,
+            ActiveMode::Buffer => self.buffer_write(bytes).await,
+            ActiveMode::Undecided => Err(FsError::GeneralFailure),
+        };
+        if res.is_err() && self.mode == ActiveMode::Stream {
+            // body 传到一半失败：dav-server 不会再调 flush，所以这里必须自己收尾——
+            // 否则 open() 里推的占位会永远留在 uploading 表里，PROPFIND 会看到一个
+            // 并不存在的文件。
+            error!(file_name = %self.file.file_name, "streaming write failed, aborting multipart");
+            if let Some(mut st) = self.stream.take() {
+                self.abort_stream(&mut st).await;
+            }
+            self.finish_cleanup().await;
+        }
+        res
+    }
+
+    /// 流式上传收尾：尾片 → 等在途分片 → up_hash → 删旧文件 → commit → finish。
+    ///
+    /// 所有出口（成功 / 长度不符 / 分片失败）都会走到 abort + cleanup。
+    async fn stream_finish(&mut self) -> Result<(), FsError> {
+        let Some(mut st) = self.stream.take() else {
+            return Ok(());
+        };
+        let result = self.stream_finalize(&mut st).await;
+        if let Err(err) = &result {
+            error!(file_name = %self.file.file_name, error = ?err, "streaming upload failed, aborting multipart");
+            self.abort_stream(&mut st).await;
+        }
+        self.finish_cleanup().await;
+        result
+    }
+
+    async fn stream_finalize(&mut self, st: &mut StreamUpload) -> Result<(), FsError> {
+        // 1. 尾片 + 等所有在途分片
+        if !st.discard && !st.part_buf.is_empty() {
+            let part = st.part_buf.split().freeze();
+            st.dispatch(&self.fs.drive, part).await?;
+        }
+        st.drain().await?;
+        if st.received != st.total {
+            error!(
+                file_name = %self.file.file_name,
+                received = st.received,
+                expected = st.total,
+                "streaming upload: body length mismatch, refusing to commit"
+            );
+            return Err(FsError::GeneralFailure);
+        }
+        self.stream_commit(st).await
+    }
+
+    async fn stream_commit(&mut self, st: &StreamUpload) -> Result<(), FsError> {
+        // 只收不传的两种情况
+        if st.discard && !st.instant {
+            // --skip-upload-same-size：旧文件原封不动
+            return Ok(());
+        }
+
+        // 2. up_hash。流式下哈希是最后才算出来的，所以秒传判定也只能放在这里：
+        //    命中就跳过 commit（分片白传了，但换来的是全程时间重叠）。
+        if !st.instant && !st.early_finish {
+            let md5 = format!("{:x}", self.md5_ctx.clone().compute());
+            let sha1 = format!("{:x}", self.sha1_ctx.clone().finalize());
+            let res = self
+                .fs
+                .drive
+                .up_hash(&md5, &sha1, &st.ctx.task_id)
+                .await
+                .map_err(|err| {
+                    error!(file_name = %self.file.file_name, error = %err, "hash file failed");
+                    FsError::GeneralFailure
+                })?;
+            if res.data.finish {
+                info!(file_name = %self.file.file_name, "instant upload: hit at up_hash");
+                self.remove_old_file(st).await;
+                self.best_effort_finish(st).await;
+                return Ok(());
+            }
+        }
+
+        // 3. 覆盖写：数据已经全部在 OSS 上了，现在才动旧文件。
+        //    放在 commit **之前**：夸克同名文件会互相干扰；
+        //    放在全部分片成功**之后**：客户端中途断线不会把原文件弄丢。
+        self.remove_old_file(st).await;
+
+        if st.instant || st.early_finish {
+            self.best_effort_finish(st).await;
+            return Ok(());
+        }
+
+        // 4. commit + finish。commit 失败重试：分片还在 OSS 上，重试代价只是几个请求。
+        let mut etags = Vec::with_capacity(st.etags.len());
+        for (idx, etag) in st.etags.iter().enumerate() {
+            match etag {
+                Some(etag) => etags.push(etag.clone()),
+                None => {
+                    error!(file_name = %self.file.file_name, part = idx + 1, "missing etag for part");
+                    return Err(FsError::GeneralFailure);
+                }
+            }
+        }
+
+        let commit_req = UpAuthAndCommitRequest {
+            md5s: etags,
+            callback: st.callback.clone(),
+            bucket: st.ctx.bucket.clone(),
+            obj_key: st.ctx.obj_key.clone(),
+            upload_id: st.ctx.upload_id.clone(),
+            auth_info: st.ctx.auth_info.clone(),
+            task_id: st.ctx.task_id.clone(),
+            upload_url: st.ctx.upload_url.clone(),
+        };
+
+        let mut last_err = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                warn!(file_name = %self.file.file_name, attempt, "retry commit");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            match self.fs.drive.up_auth_and_commit(commit_req.clone()).await {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    error!(file_name = %self.file.file_name, error = %err, "commit upload failed");
+                    last_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            error!(file_name = %self.file.file_name, error = %err, "commit upload failed after retries");
+            return Err(FsError::GeneralFailure);
+        }
+
+        self.fs
+            .drive
+            .finish(&st.ctx.obj_key, &st.ctx.task_id)
+            .await
+            .map_err(|err| {
+                error!(file_name = %self.file.file_name, error = %err, "finish upload failed");
+                FsError::GeneralFailure
+            })?;
+        Ok(())
+    }
+
+    /// 删除被覆盖的旧文件。失败只记日志——不能因为删旧文件失败就丢掉已经传完的新文件。
+    async fn remove_old_file(&self, st: &StreamUpload) {
+        let Some(fid) = st.old_fid.as_deref() else {
+            return;
+        };
+        if let Err(err) = self.fs.drive.remove_file(fid, !self.fs.no_trash).await {
+            error!(file_name = %self.file.file_name, fid, error = %err, "delete old file before commit failed");
+        }
+    }
+
+    /// 秒传 / 提前完成时关掉上传任务。
+    ///
+    /// 后端既然已经返回 finish，通常不需要再调；但不调的风险是任务悬着、文件要等
+    /// 后台扫一遍才出现。所以调一次，失败只记日志——不能因为收尾失败就回滚一个
+    /// 已经成功的上传。
+    async fn best_effort_finish(&self, st: &StreamUpload) {
+        if st.ctx.task_id.is_empty() || st.ctx.obj_key.is_empty() {
+            return;
+        }
+        if let Err(err) = self.fs.drive.finish(&st.ctx.obj_key, &st.ctx.task_id).await {
+            debug!(file_name = %self.file.file_name, error = %err, "finish after instant upload failed (ignored)");
+        }
+    }
+
+    /// 上传失败时尽力释放 OSS 上已传的分片。
+    ///
+    /// 先停掉在途任务：否则一个 PUT 可能在 AbortMultipartUpload 之后才落地，
+    /// abort 就白做了（分片靠 OSS 过期回收，不会报错）。
+    async fn abort_stream(&self, st: &mut StreamUpload) {
+        st.inflight.abort_all();
+        if st.discard || st.ctx.upload_id.is_empty() {
+            return;
+        }
+        if let Err(err) = self
+            .fs
+            .drive
+            .abort_upload(
+                &st.ctx.auth_info,
+                &st.ctx.task_id,
+                &st.ctx.bucket,
+                &st.ctx.upload_url,
+                &st.ctx.obj_key,
+                &st.ctx.upload_id,
+            )
+            .await
+        {
+            debug!(file_name = %self.file.file_name, error = %err, "abort multipart upload failed (ignored)");
+        }
+    }
+
+    /// 上传结束后的收尾：删占位、失效目录缓存。
+    async fn finish_cleanup(&mut self) {
+        let temp_path = if self.upload_state.temp_file_path.is_empty() {
+            None
+        } else {
+            Some(self.upload_state.temp_file_path.clone())
+        };
+        self.temp_file = None;
+        self.stream = None;
+        self.upload_state = UploadState::default();
+        finish_upload_cleanup(
+            self.fs.clone(),
+            self.file.parent_path.clone().unwrap_or_default(),
+            self.file.file_name.clone(),
+            self.parent_dir.clone(),
+            temp_path,
+        )
+        .await;
     }
 
     async fn do_flush(&mut self) -> Result<(), FsError> {
@@ -836,15 +1735,21 @@ impl QuarkDavFile {
         let sha1 = format!("{:x}", self.sha1_ctx.clone().finalize());
         let md5 = format!("{:x}", self.md5_ctx.clone().compute());
 
-        // If old file exists, compare hash before deleting
-        if !self.file.fid.is_empty() {
+        // 旧文件先只**比对**，不删：落盘模式要先把分片传完才能动它，
+        // 否则客户端中途断线就是两头空。
+        let old_fid = if self.file.fid.is_empty() {
+            None
+        } else {
+            Some(self.file.fid.clone())
+        };
+
+        if let Some(fid) = old_fid.as_deref() {
             // Fetch the cloud file's MD5 via download API and compare
-            match self.fs.drive.get_file_md5(&self.file.fid).await {
+            match self.fs.drive.get_file_md5(fid).await {
                 Ok(Some(cloud_md5)) if cloud_md5.eq_ignore_ascii_case(&md5) => {
                     debug!(file_name = %self.file.file_name, md5 = %md5,
                            "skip uploading: content hash unchanged");
-                    self.upload_state.is_finished = true;
-                    self.after_flush().await?;
+                    self.finish_cleanup().await;
                     return Ok(());
                 }
                 Ok(_) => {
@@ -859,14 +1764,20 @@ impl QuarkDavFile {
             if self.fs.skip_upload_same_size && self.file.size == size {
                 debug!(file_name = %self.file.file_name, size = size,
                        "skip uploading: same size");
-                self.upload_state.is_finished = true;
-                self.after_flush().await?;
+                self.finish_cleanup().await;
                 return Ok(());
             }
-            // Content is different, now delete old file before uploading
-            if let Err(err) = self.fs.drive
-                .remove_file(&self.file.fid, !self.fs.no_trash).await
-            {
+        }
+
+        // 落盘模式**保持旧顺序**：先删旧文件再 up_pre。
+        //
+        // 这是线上跑过的行为，所以 buffer 模式是 stream 模式的真正兜底——stream 模式把
+        // 删除推迟到分片传完之后（避免客户端断线丢数据），但那意味着 up_pre 是在同名文件
+        // 还存在时调用的；如果夸克拒绝这种 up_pre，stream 的覆盖写就会失败。
+        // 那时切到 buffer 就能回到已验证的路径。
+        // 代价是断线会丢旧文件——这是旧行为，不是回退。
+        if let Some(fid) = old_fid.as_deref() {
+            if let Err(err) = self.fs.drive.remove_file(fid, !self.fs.no_trash).await {
                 error!(file_name = %self.file.file_name, error = %err,
                        "delete file before upload failed");
             }
@@ -885,8 +1796,8 @@ impl QuarkDavFile {
 
         if res.data.finish {
             // 秒传
-            self.upload_state.is_finished = true;
-            self.after_flush().await?;
+            info!(file_name = %self.file.file_name, "instant upload: hit at up_pre");
+            self.finish_cleanup().await;
             return Ok(());
         }
         self.upload_state.auth_info = res.data.auth_info;
@@ -923,120 +1834,142 @@ impl QuarkDavFile {
             FsError::GeneralFailure
         })?;
         if res.data.finish {
-            self.upload_state.is_finished = true;
-            self.after_flush().await?;
+            info!(file_name = %self.file.file_name, "instant upload: hit at up_hash");
+            self.finish_cleanup().await;
             return Ok(());
         }
+
+        // 临时文件写完了：刷盘 + 关句柄，接下来要从磁盘读回来。
+        if let Some(mut file) = self.temp_file.take() {
+            file.flush().await.map_err(|err| {
+                error!(file_name = %self.file.file_name, error = %err, "flush temp file failed");
+                FsError::GeneralFailure
+            })?;
+        }
+
+        let chunk_size = self.upload_state.chunk_size as usize;
+        let concurrency = self.part_concurrency(chunk_size);
+
         // Spawn upload task so it won't be cancelled if client disconnects.
         // We still await the result — if the client stays connected, it gets the real result.
         // If the client disconnects (e.g. timeout), the spawned task continues uploading.
         let drive = self.fs.drive.clone();
         let upload_state = self.upload_state.clone();
         let file_name = self.file.file_name.clone();
-        let parent_path = self.file.parent_path.as_ref().unwrap().clone();
+        let parent_path = self.file.parent_path.clone().unwrap_or_default();
         let parent_dir = self.parent_dir.clone();
         let fs = self.fs.clone();
 
         let handle = tokio::spawn(async move {
-            // upload chunks
-            let chunk_size = upload_state.chunk_size as usize;
-            let temp_path = &upload_state.temp_file_path;
-            let file = File::open(temp_path).await.map_err(|err| {
+            let temp_path = upload_state.temp_file_path.clone();
+            let file = File::open(&temp_path).await.map_err(|err| {
                 error!(file_name = %file_name, error = %err, "open temp file failed");
                 FsError::GeneralFailure
             })?;
-            let mut file = tokio::io::BufReader::new(file);
+            let mut reader = tokio::io::BufReader::new(file);
             let chunk_count = upload_state.chunk_count;
-            let mut etags = vec![String::new(); chunk_count as usize];
+            let mut etags: Vec<Option<String>> = vec![None; chunk_count as usize];
+            let mut early_finish = false;
 
-            let mime_type = &upload_state.mime_type;
-            let obj_key = &upload_state.obj_key;
-            let bucket = &upload_state.bucket;
-            let task_id = &upload_state.task_id;
-            let upload_id = &upload_state.upload_id;
-            let upload_url = &upload_state.upload_url;
-
-            for chunk_idx in 1..=chunk_count {
-                let bytes_to_read = if chunk_idx == chunk_count {
-                    let remaining_bytes = upload_state.size as usize - ((chunk_idx - 1) as usize * chunk_size);
-                    std::cmp::min(remaining_bytes, chunk_size)
-                } else {
-                    chunk_size
-                };
-                let mut buf = vec![0u8; bytes_to_read];
-                file.read_exact(&mut buf).await.map_err(|e| {
-                    error!(file_name = %file_name, error = %e, "read temp file failed");
-                    FsError::GeneralFailure
-                })?;
-                let now: chrono::DateTime<chrono::Utc> = chrono::Utc::now();
-                let utc_time = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-                let auth_meta = drive.up_part_auth_meta(mime_type, &utc_time, bucket, obj_key, chunk_idx as u32, upload_id).await.map_err(|err| {
-                    error!(file_name = %file_name, error = %err, "get upload part auth meta failed");
-                    FsError::GeneralFailure
-                })?;
-                let auth_info = &upload_state.auth_info;
-                let auth_res = drive.auth(auth_info, &auth_meta, task_id).await.map_err(|err| {
-                    error!(file_name = %file_name, error = %err, "auth upload part failed");
-                    FsError::GeneralFailure
-                })?;
-                let up_req = UpPartMethodRequest {
-                    auth_key: auth_res.data.auth_key,
-                    mime_type: upload_state.mime_type.clone(),
-                    utc_time,
-                    bucket: bucket.clone(),
-                    upload_url: upload_url.clone(),
-                    obj_key: obj_key.clone(),
-                    part_number: chunk_idx as u32,
-                    upload_id: upload_id.to_string(),
-                    part_bytes: buf,
-                };
-                let res = drive.up_part(up_req).await.map_err(|err| {
-                    error!(file_name = %file_name, error = %err, "upload chunk failed");
-                    FsError::GeneralFailure
-                })?;
-                let etag_from_up_part = res.unwrap();
-                if etag_from_up_part == "finish" {
-                    // cleanup
-                    if tokio::fs::metadata(temp_path).await.is_ok() {
-                        let _ = tokio::fs::remove_file(temp_path).await;
-                    }
-                    fs.remove_uploading_file(&parent_path, &file_name);
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    fs.dir_cache.invalidate(parent_dir.as_path()).await;
-                    return Ok(());
-                }
-                etags[(chunk_idx - 1) as usize] = etag_from_up_part;
-            }
-
-            // commit
-            let callback = upload_state.callback.clone().unwrap();
-            let commit_req = UpAuthAndCommitRequest {
-                md5s: etags,
-                callback,
-                bucket: bucket.clone(),
-                obj_key: obj_key.clone(),
-                upload_id: upload_id.clone(),
+            let ctx = PartContext {
                 auth_info: upload_state.auth_info.clone(),
-                task_id: task_id.clone(),
-                upload_url: upload_url.clone(),
+                task_id: upload_state.task_id.clone(),
+                upload_id: upload_state.upload_id.clone(),
+                upload_url: upload_state.upload_url.clone(),
+                bucket: upload_state.bucket.clone(),
+                obj_key: upload_state.obj_key.clone(),
+                mime_type: upload_state.mime_type.clone(),
             };
-            drive.up_auth_and_commit(commit_req).await.map_err(|err| {
-                error!(file_name = %file_name, error = %err, "commit upload failed");
-                FsError::GeneralFailure
-            })?;
-            drive.finish(obj_key, task_id).await.map_err(|err| {
-                error!(file_name = %file_name, error = %err, "finish upload failed");
-                FsError::GeneralFailure
-            })?;
 
-            // cleanup
-            if tokio::fs::metadata(temp_path).await.is_ok() {
-                let _ = tokio::fs::remove_file(temp_path).await;
+            // 顺序读盘（磁盘顺序读很快），并发上传。和流式路径共用 upload_one_part：
+            // 夸克按连接限速，串行 PUT 会被压在 ~10 Mbps。
+            let slots = Arc::new(Semaphore::new(concurrency));
+            let mut inflight: JoinSet<(u32, Result<PartOutcome, String>)> = JoinSet::new();
+
+            let upload_result: Result<(), FsError> = async {
+                for chunk_idx in 1..=chunk_count {
+                    let bytes_to_read = if chunk_idx == chunk_count {
+                        let remaining_bytes =
+                            upload_state.size as usize - ((chunk_idx - 1) as usize * chunk_size);
+                        std::cmp::min(remaining_bytes, chunk_size)
+                    } else {
+                        chunk_size
+                    };
+                    let mut buf = vec![0u8; bytes_to_read];
+                    reader.read_exact(&mut buf).await.map_err(|err| {
+                        error!(file_name = %file_name, error = %err, "read temp file failed");
+                        FsError::GeneralFailure
+                    })?;
+
+                    let permit = slots
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| FsError::GeneralFailure)?;
+                    let drive = drive.clone();
+                    let ctx = ctx.clone();
+                    inflight.spawn(async move {
+                        let _global = upload_slots().acquire().await.ok();
+                        let _permit = permit;
+                        let res = upload_one_part(&drive, &ctx, chunk_idx as u32, Bytes::from(buf))
+                            .await
+                            .map_err(|e| e.to_string());
+                        (chunk_idx as u32, res)
+                    });
+
+                    while let Some(joined) = inflight.try_join_next() {
+                        record_part(&mut etags, &mut early_finish, joined)?;
+                    }
+                }
+                while let Some(joined) = inflight.join_next().await {
+                    record_part(&mut etags, &mut early_finish, joined)?;
+                }
+                Ok(())
             }
-            fs.remove_uploading_file(&parent_path, &file_name);
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            fs.dir_cache.invalidate(parent_dir.as_path()).await;
+            .await;
 
+            if let Err(err) = upload_result {
+                // 分片没传完，直接放弃（OSS 分片靠过期回收）。注意落盘模式下旧文件
+                // 已经删掉了——这是旧行为，切到 buffer 模式就要接受这个风险。
+                error!(file_name = %file_name, "buffered upload aborted");
+                finish_upload_cleanup(fs, parent_path, file_name, parent_dir, Some(temp_path)).await;
+                return Err(err);
+            }
+
+            if !early_finish {
+                // 旧文件已在 up_pre 之前删除
+                let mut md5s = Vec::with_capacity(etags.len());
+                for (idx, etag) in etags.iter().enumerate() {
+                    match etag {
+                        Some(etag) => md5s.push(etag.clone()),
+                        None => {
+                            error!(file_name = %file_name, part = idx + 1, "missing etag for part");
+                            return Err(FsError::GeneralFailure);
+                        }
+                    }
+                }
+
+                let commit_req = UpAuthAndCommitRequest {
+                    md5s,
+                    callback: upload_state.callback.clone().unwrap(),
+                    bucket: ctx.bucket.clone(),
+                    obj_key: ctx.obj_key.clone(),
+                    upload_id: ctx.upload_id.clone(),
+                    auth_info: ctx.auth_info.clone(),
+                    task_id: ctx.task_id.clone(),
+                    upload_url: ctx.upload_url.clone(),
+                };
+                drive.up_auth_and_commit(commit_req).await.map_err(|err| {
+                    error!(file_name = %file_name, error = %err, "commit upload failed");
+                    FsError::GeneralFailure
+                })?;
+                drive.finish(&ctx.obj_key, &ctx.task_id).await.map_err(|err| {
+                    error!(file_name = %file_name, error = %err, "finish upload failed");
+                    FsError::GeneralFailure
+                })?;
+            }
+
+            finish_upload_cleanup(fs, parent_path, file_name, parent_dir, Some(temp_path)).await;
             Ok::<(), FsError>(())
         });
 
@@ -1079,13 +2012,17 @@ impl QuarkDavFile {
         let empty_md5 = "d41d8cd98f00b204e9800998ecf8427e";
 
         // If old file exists, compare hash before deleting
-        if !self.file.fid.is_empty() {
-            match self.fs.drive.get_file_md5(&self.file.fid).await {
+        let old_fid = if self.file.fid.is_empty() {
+            None
+        } else {
+            Some(self.file.fid.clone())
+        };
+        if let Some(fid) = old_fid.as_deref() {
+            match self.fs.drive.get_file_md5(fid).await {
                 Ok(Some(cloud_md5)) if cloud_md5.eq_ignore_ascii_case(empty_md5) => {
                     debug!(file_name = %self.file.file_name,
                            "skip uploading: empty file content hash unchanged");
-                    self.upload_state.is_finished = true;
-                    self.after_flush().await?;
+                    self.finish_cleanup().await;
                     return Ok(());
                 }
                 Ok(_) => {}
@@ -1093,13 +2030,6 @@ impl QuarkDavFile {
                     debug!(file_name = %self.file.file_name, error = %err,
                            "failed to get cloud file md5, proceeding with upload");
                 }
-            }
-            // Content is different, now delete old file before uploading
-            if let Err(err) = self.fs.drive
-                .remove_file(&self.file.fid, !self.fs.no_trash).await
-            {
-                error!(file_name = %self.file.file_name, error = %err,
-                       "delete file before upload failed");
             }
         }
 
@@ -1117,10 +2047,18 @@ impl QuarkDavFile {
 
         if res.data.finish {
             // 秒传
-            self.upload_state.is_finished = true;
-            self.after_flush().await?;
+            self.finish_cleanup().await;
             return Ok(());
         }
+
+        // 与 do_flush 一致：先删旧文件再开分片任务（这条路径只有 0 字节文件在用，
+        // 没有中途断线丢数据的顾虑——body 已经收完了）。
+        if let Some(fid) = old_fid.as_deref() {
+            if let Err(err) = self.fs.drive.remove_file(fid, !self.fs.no_trash).await {
+                error!(file_name = %self.file.file_name, error = %err, "delete file before upload failed");
+            }
+        }
+
         self.upload_state.auth_info = res.data.auth_info;
         self.upload_state.callback = Some(res.data.callback.clone());
         self.upload_state.task_id = res.data.task_id.clone();
@@ -1156,177 +2094,116 @@ impl QuarkDavFile {
             FsError::GeneralFailure
         })?;
         if res.data.finish {
-            self.upload_state.is_finished = true;
-            self.after_flush().await?;
+            info!(file_name = %self.file.file_name, "instant upload: empty file hit at up_hash");
+            self.finish_cleanup().await;
             return Ok(());
         }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        self.upload_state.temp_file_path = format!("./temp/{}_{}", timestamp, self.file.file_name);
+        self.upload_state.temp_file_path = temp_file_path(&self.file.file_name);
 
-        // 创建一个空白文件txt
-        let empty_file_content = b"";
+        // 创建一个空白文件
+        if let Some(parent) = Path::new(&self.upload_state.temp_file_path).parent() {
+            if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                error!(error = %err, "create temp dir failed");
+            }
+        }
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(true)
             .open(&self.upload_state.temp_file_path)
             .await
             .map_err(|e| {
                 error!(file_name = %self.file.file_name, error = %e, "failed to create temp file");
                 FsError::GeneralFailure
             })?;
-        file.write_all(empty_file_content).await.map_err(|e| {
-            error!(file_name = %self.file.file_name, error = %e, "write to temp file failed");
-            FsError::GeneralFailure
-        })?;
         file.flush().await.map_err(|e| {
             error!(file_name = %self.file.file_name, error = %e, "flush temp file failed");
             FsError::GeneralFailure
         })?;
+        drop(file);
+
         self.upload_chunk().await?;
-        self.after_flush().await?;
+        self.finish_cleanup().await;
 
-        Ok(())
-    }
-
-
-    async fn consume_buf(&mut self) -> Result<(), FsError> {
-        let temp_path = self.upload_state.temp_file_path.clone();
-        let mut md5_ctx = self.md5_ctx.clone();
-        let mut sha1_ctx = self.sha1_ctx.clone();
-        let bytes = self.upload_state.buffer.split().freeze().to_vec();
-        // 写入临时文件
-        self.upload_state.size = self.upload_state.size + bytes.len() as u64;
-        if let Some(parent) = std::path::Path::new(&temp_path).parent() {
-            if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                error!("create_dir_all failed: {}, path: {:?}", e, parent);
-            }
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(true)
-            .open(&temp_path)
-            .await
-            .map_err(|e| {
-                error!("failed to open file: {}, {}", temp_path, e);
-                FsError::GeneralFailure
-            })?;
-        file.write_all(&bytes).await.map_err(|e| {
-            error!(file_name = %self.file.file_name, error = %e, "write to temp file failed");
-            FsError::GeneralFailure
-        })?;
-        file.flush().await.map_err(|e| {
-            error!(file_name = %self.file.file_name, error = %e, "flush temp file failed");
-            FsError::GeneralFailure
-        })?;
-        // 更新哈希
-        md5_ctx.consume(&bytes);
-        sha1_ctx.update(&bytes);
-        // 保存回结构体
-        self.md5_ctx = md5_ctx;
-        self.sha1_ctx = sha1_ctx;
         Ok(())
     }
 
     async fn upload_chunk(&mut self) -> Result<(), FsError> {
-
         let chunk_size = self.upload_state.chunk_size as usize;
-        let temp_path = &self.upload_state.temp_file_path;
-        let file = File::open(temp_path).await.map_err(|err| {
+        let temp_path = self.upload_state.temp_file_path.clone();
+        let file = File::open(&temp_path).await.map_err(|err| {
             error!(file_name = %self.file.file_name, error = %err, "open temp file failed");
             FsError::GeneralFailure
         })?;
-        let mut file = tokio::io::BufReader::new(file);
+        let mut reader = tokio::io::BufReader::new(file);
         let chunk_count = self.upload_state.chunk_count;
-        // 定义一个字符串数组，size = chunk_count
-        let mut etags = vec![String::new(); chunk_count as usize];
-        // 分块上传文件,将temp_path目录所在文件,切成chunk_count块，每块大小 chunk_size，分块上传文件到夸克网盘
-        // auth
-        let mime_type = &self.upload_state.mime_type;
-        let obj_key = &self.upload_state.obj_key;
-        let bucket = &self.upload_state.bucket;
-        let task_id = &self.upload_state.task_id;
-        let upload_id = &self.upload_state.upload_id;
-        let upload_url = &self.upload_state.upload_url;
+        let mut etags: Vec<Option<String>> = vec![None; chunk_count as usize];
 
-        for chunk_idx in 1..= chunk_count {
+        let ctx = PartContext {
+            auth_info: self.upload_state.auth_info.clone(),
+            task_id: self.upload_state.task_id.clone(),
+            upload_id: self.upload_state.upload_id.clone(),
+            upload_url: self.upload_state.upload_url.clone(),
+            bucket: self.upload_state.bucket.clone(),
+            obj_key: self.upload_state.obj_key.clone(),
+            mime_type: self.upload_state.mime_type.clone(),
+        };
 
+        // 这条路径现在只剩 0 字节文件（upload_mini_byte_file）在用：单分片，串行即可。
+        for chunk_idx in 1..=chunk_count {
             let bytes_to_read = if chunk_idx == chunk_count {
-                // 最后一块可能小于 chunk_size
-                let remaining_bytes = self.upload_state.size as usize - ((chunk_idx - 1) as usize * chunk_size);
+                let remaining_bytes =
+                    self.upload_state.size as usize - ((chunk_idx - 1) as usize * chunk_size);
                 std::cmp::min(remaining_bytes, chunk_size)
             } else {
                 chunk_size
             };
-            let mut buf = vec![0u8; bytes_to_read]; // 创建指定大小的缓冲区
-            file.read_exact(&mut buf).await.map_err(|e| {
-                error!(file_name = %self.file.file_name, error = %e, "read temp file failed");
-                FsError::GeneralFailure
-            })?;
-            let now: chrono::DateTime<chrono::Utc> = chrono::Utc::now();
-            // RFC1123 格式
-            let utc_time = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-            let auth_meta = self.fs.drive.up_part_auth_meta(mime_type, &utc_time, bucket, obj_key, chunk_idx as u32, upload_id).await.map_err(|err| {
-                error!(file_name = %self.file.file_name, error = %err, "get upload part auth meta failed");
-                FsError::GeneralFailure
-            })?;
-            let auth_info = &self.upload_state.auth_info;
-
-            let auth_res = self.fs.drive.auth(auth_info, &auth_meta, task_id).await.map_err(|err| {
-                error!(file_name = %self.file.file_name, error = %err, "auth upload part failed");
+            let mut buf = vec![0u8; bytes_to_read];
+            reader.read_exact(&mut buf).await.map_err(|err| {
+                error!(file_name = %self.file.file_name, error = %err, "read temp file failed");
                 FsError::GeneralFailure
             })?;
 
-
-            let auth_key = auth_res.data.auth_key;
-
-            let up_req = UpPartMethodRequest {
-                auth_key: auth_key.clone(),
-                mime_type: self.upload_state.mime_type.clone(),
-                utc_time: utc_time.clone(),
-                bucket: bucket.clone(),
-                upload_url: upload_url.clone(),
-                obj_key: obj_key.clone(),
-                part_number: chunk_idx as u32,
-                upload_id: upload_id.to_string(),
-                part_bytes: buf,
-            };
-
-            let res = self.fs.drive.up_part(up_req).await.map_err(|err| {
-                error!(file_name = %self.file.file_name, error = %err, "upload chunk failed");
-                FsError::GeneralFailure
-            })?;
-            let etag_from_up_part = res.unwrap();
-            // 检查是否提前完成
-            if etag_from_up_part == "finish" {
-                return Ok(());
+            let outcome = upload_one_part(&self.fs.drive, &ctx, chunk_idx as u32, Bytes::from(buf))
+                .await
+                .map_err(|err| {
+                    error!(file_name = %self.file.file_name, error = %err, "upload chunk failed");
+                    FsError::GeneralFailure
+                })?;
+            match outcome {
+                PartOutcome::Etag(etag) => etags[(chunk_idx - 1) as usize] = Some(etag),
+                // 后端提前完成，不用 commit
+                PartOutcome::Finished => return Ok(()),
             }
-            etags[(chunk_idx - 1) as usize] = etag_from_up_part;
-            // self.upload_state.chunk += 1;
         }
-        let callback = self.upload_state.callback.clone().unwrap();
 
-        let auth_info = &self.upload_state.auth_info;
-        let commit_req = UpAuthAndCommitRequest{
-            md5s: etags.clone(),
-            callback: callback,
-            bucket: bucket.clone(),
-            obj_key: obj_key.clone(),
-            upload_id: upload_id.clone(),
-            auth_info: auth_info.clone(),
-            task_id: task_id.clone(),
-            upload_url: upload_url.clone(),
+        let md5s = etags
+            .into_iter()
+            .enumerate()
+            .map(|(idx, etag)| match etag {
+                Some(etag) => Ok(etag),
+                None => {
+                    error!(file_name = %self.file.file_name, part = idx + 1, "missing etag for part");
+                    Err(FsError::GeneralFailure)
+                }
+            })
+            .collect::<Result<Vec<String>, FsError>>()?;
+
+        let commit_req = UpAuthAndCommitRequest {
+            md5s,
+            callback: self.upload_state.callback.clone().unwrap(),
+            bucket: ctx.bucket.clone(),
+            obj_key: ctx.obj_key.clone(),
+            upload_id: ctx.upload_id.clone(),
+            auth_info: ctx.auth_info.clone(),
+            task_id: ctx.task_id.clone(),
+            upload_url: ctx.upload_url.clone(),
         };
-        // commit
         self.fs.drive.up_auth_and_commit(commit_req).await.map_err(|err| {
             error!(file_name = %self.file.file_name, error = %err, "commit upload failed");
             FsError::GeneralFailure
         })?;
-        // finish upload
-        self.fs.drive.finish(&obj_key, &task_id).await.map_err(|err| {
+        self.fs.drive.finish(&ctx.obj_key, &ctx.task_id).await.map_err(|err| {
             error!(file_name = %self.file.file_name, error = %err, "finish upload failed");
             FsError::GeneralFailure
         })?;
@@ -1334,25 +2211,9 @@ impl QuarkDavFile {
         Ok(())
     }
 
-    async fn delete_temp_file(&self) -> Result<(), FsError> {
-        let temp_path = &self.upload_state.temp_file_path;
-        if tokio::fs::metadata(temp_path).await.is_ok() {
-            if let Err(err) = tokio::fs::remove_file(temp_path).await {
-                error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "remove temp file failed");
-            }
-        }
-        Ok(())
-    }
-
-    async fn after_flush(&mut self) -> Result<(), FsError> {
-        self.delete_temp_file().await?;
-        let parent_path = self.file.parent_path.as_ref().unwrap().as_str();
-        self.fs.remove_uploading_file(parent_path, &self.file.file_name);
-        self.upload_state = UploadState::default();
-        // sleep 1s for quark server to update cache
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        self.fs.dir_cache.invalidate(self.parent_dir.as_path()).await;
-        Ok(())
+    /// 分片并发度（落盘模式）：只给一个内存上界。
+    fn part_concurrency(&self, part_size: usize) -> usize {
+        plan_concurrency(self.fs.upload_concurrency, 0, part_size)
     }
 
     async fn get_download_url(&self) -> Result<String, FsError> {
@@ -1410,22 +2271,27 @@ impl DavFile for QuarkDavFile {
     }
 
     /// write file : open -> metadata -> flush -> write_buf/write_byte -> flush
-    fn write_buf(&mut self, buf: Box<dyn bytes::Buf + Send>) -> FsFuture<()>{
+    ///
+    /// 每次调用就是 body 里的一个 frame（hyper 一帧 8~64 KB）。流式模式下攒满一个
+    /// `part_size` 就发出去；夸克收不过来时，`dispatch` 里的信号量会在这里 await，
+    /// 从而把背压传回客户端。
+    fn write_buf(&mut self, mut buf: Box<dyn bytes::Buf + Send>) -> FsFuture<()> {
         debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: write_buf");
         async move {
-            if self.prepare_for_upload().await? {
-                self.upload_state.buffer.put(buf);
-                self.consume_buf().await?;
+            let remaining = buf.remaining();
+            if remaining == 0 {
+                return Ok(());
             }
-            Ok(())
+            let bytes = buf.copy_to_bytes(remaining);
+            self.on_write(bytes).await
         }
             .boxed()
     }
 
 
+    /// dav-server 在 body frame 本身就是 `Bytes` 时走这条路——零拷贝直通。
     fn write_bytes(&mut self, buf: bytes::Bytes) -> FsFuture<()> {
-        let buf: Box<dyn Buf + Send> = Box::new(buf);
-        self.write_buf(buf)
+        async move { self.on_write(buf).await }.boxed()
     }
 
     fn read_bytes(&mut self, count: usize) -> FsFuture<Bytes> {
@@ -1530,30 +2396,47 @@ impl DavFile for QuarkDavFile {
     fn flush(&mut self) -> FsFuture<()> {
         debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: flush");
         async move {
-            // if self.upload_state.flush_count >=1 {
-            //     // maybe zero byte file, try to upload again
-            //     // TODO :
-            //     // How to judge if a file is zero byte?
-            //     // now it is not working
-            //     // self.upload_mini_byte_file().await?;
-            //     // return Ok(());
-            // }
-
-            if !self.upload_state.is_uploading {
-                debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: flush - no temp file path");
-                self.upload_state.flush_count = self.upload_state.flush_count + 1;
-                return Ok(());
-            }
-
-            if self.upload_state.is_finished {
-                debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: flush - already finished");
-                return Ok(());
-            }
-            let res = self.do_flush().await;
-            if let Err(err) = res {
-                error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "file: flush failed");
-                self.after_flush().await?;
-                return Err(err);
+            match self.mode {
+                ActiveMode::Stream => {
+                    if self.stream.is_none() {
+                        return Ok(());
+                    }
+                    if let Err(err) = self.stream_finish().await {
+                        error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "file: streaming flush failed");
+                        return Err(err);
+                    }
+                    return Ok(());
+                }
+                ActiveMode::Buffer => {
+                    if self.upload_state.is_finished {
+                        debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: flush - already finished");
+                        return Ok(());
+                    }
+                    let res = self.do_flush().await;
+                    if let Err(err) = res {
+                        error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "file: flush failed");
+                        self.finish_cleanup().await;
+                        return Err(err);
+                    }
+                    return Ok(());
+                }
+                ActiveMode::Undecided => {
+                    // 一个字节都没写。两种情况：
+                    //   * 真的是 0 字节文件 —— 必须建一个空文件，否则 dav-server 回 201
+                    //     而网盘里什么都没有，而且 open() 里推的占位会永远留在 uploading 表里；
+                    //   * 只读打开 / 其他 —— 什么都不做。
+                    self.upload_state.flush_count += 1;
+                    if self.declared_size == Some(0) {
+                        debug!(file_name = %self.file.file_name, "file: flush - creating empty file");
+                        if let Err(err) = self.upload_mini_byte_file().await {
+                            error!(file_name = %self.file.file_name, error = %err, "create empty file failed");
+                            self.finish_cleanup().await;
+                            return Err(err);
+                        }
+                    } else {
+                        debug!(file_name = %self.file.file_name, "file: flush - nothing written");
+                    }
+                }
             }
             Ok(())
         }.boxed()
@@ -1669,5 +2552,68 @@ mod tests {
         let url = "https://example.com/file?Expires=not_a_number";
         // Non-numeric Expires should not cause a panic, returns false
         assert!(!is_url_expired(url));
+    }
+
+    // ---------------- 上传路径 ----------------
+
+    #[test]
+    fn test_upload_mode_parse() {
+        assert_eq!(UploadMode::parse("stream"), Some(UploadMode::Stream));
+        assert_eq!(UploadMode::parse("STREAM"), Some(UploadMode::Stream));
+        assert_eq!(UploadMode::parse(" streaming "), Some(UploadMode::Stream));
+        assert_eq!(UploadMode::parse("buffer"), Some(UploadMode::Buffer));
+        assert_eq!(UploadMode::parse("temp"), Some(UploadMode::Buffer));
+        assert_eq!(UploadMode::parse("direct"), None);
+        assert_eq!(UploadMode::parse(""), None);
+    }
+
+    #[test]
+    fn test_plan_parts_uses_backend_size() {
+        let (size, count) = plan_parts(100 * 1024 * 1024, 10 * 1024 * 1024);
+        assert_eq!(size, 10 * 1024 * 1024);
+        assert_eq!(count, 10);
+    }
+
+    #[test]
+    fn test_plan_parts_rounds_up_last_part() {
+        let (_, count) = plan_parts(10 * 1024 * 1024 + 1, 10 * 1024 * 1024);
+        assert_eq!(count, 2, "最后一片不足一个分片也要占一个 part number");
+    }
+
+    #[test]
+    fn test_plan_parts_empty_file_still_one_part() {
+        let (_, count) = plan_parts(0, 10 * 1024 * 1024);
+        assert_eq!(count, 1, "0 字节文件也要有一个分片，否则 commit 没有 Part 可引用");
+    }
+
+    #[test]
+    fn test_plan_parts_clamps_absurd_sizes() {
+        // 后端给 0：必须抬到下限，否则每片都小于 OSS 的 100KB 下限
+        let (size, count) = plan_parts(10 * 1024 * 1024, 0);
+        assert_eq!(size, MIN_PART_SIZE);
+        assert_eq!(count, 10);
+
+        // 后端给一个会把内存吃光的值：必须压到上限
+        let (size, _) = plan_parts(1024 * 1024 * 1024, 512 * 1024 * 1024);
+        assert_eq!(size, MAX_PART_SIZE);
+    }
+
+    #[test]
+    fn test_plan_concurrency_priority() {
+        // 显式配置压过后端建议
+        assert_eq!(plan_concurrency(2, 8, 8 * 1024 * 1024), 2);
+        // 后端建议压过默认值
+        assert_eq!(plan_concurrency(0, 3, 8 * 1024 * 1024), 3);
+        // 都没有 → 默认值
+        assert_eq!(plan_concurrency(0, 0, 8 * 1024 * 1024), DEFAULT_PART_CONCURRENCY);
+    }
+
+    #[test]
+    fn test_plan_concurrency_capped() {
+        assert_eq!(plan_concurrency(64, 0, 8 * 1024 * 1024), MAX_PART_CONCURRENCY);
+        // 内存上界：256MB / 64MB = 4
+        assert_eq!(plan_concurrency(0, 8, 64 * 1024 * 1024), 4);
+        // 再大的分片也至少留 1 条并发，否则上传直接退化成串行
+        assert_eq!(plan_concurrency(8, 0, 1024 * 1024 * 1024), 1);
     }
 }

@@ -41,6 +41,31 @@ docker compose up -d
 cargo run --release -- --host 127.0.0.1 --state-file "$HOME/.quarkdrive-webdav.json"
 ```
 
+## 上传
+
+上传是「边收边传」：客户端的 body 还在发，分片就已经在往夸克上传了，全程不落本地磁盘。
+总耗时是 `max(客户端发, 夸克收)`，而不是两者相加；分片并发上传（夸克按连接限速，
+单流实测约 10 Mbps，4 并发能到 300 Mbps）。
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--upload-mode` / `UPLOAD_MODE` | `stream` | `stream` = 边收边传；`buffer` = 全量写临时文件后再传（旧行为） |
+| `--upload-concurrency` / `UPLOAD_CONCURRENCY` | `0` | 分片并发数。0 = 用夸克 `up_pre` 返回的 `part_thread`，缺失时取 4，上限 8 |
+| `--skip-upload-same-size` | 关 | 大小相同就整文件跳过 |
+| `--upload-wait-timeout` / `UPLOAD_WAIT_TIMEOUT` | `280` | 只对 `buffer` 模式生效：超过这个秒数就先回客户端，后台继续传 |
+
+说明：
+
+- `stream` 需要 `Content-Length`（macOS Finder 用 `X-Expected-Entity-Length`）。拿不到
+  （chunked 传输）或带 `Content-Range` 的分段写入会自动退回落盘模式，不需要手动切。
+- 流式模式下内存占用 ≈ 并发数 × 分片大小（上限 256 MB）；落盘模式需要一块等于文件
+  大小的本地磁盘空间。
+- 覆盖写时，`stream` 模式在**所有分片都上传成功之后**才删旧文件，客户端中途断线不会丢
+  原文件。`buffer` 模式保持旧行为（先删再传），断线会丢原文件——`buffer` 是 `stream`
+  出问题时的兜底路径，不是更安全的选项。
+- 秒传（`up_hash` 命中）在流式模式下会在分片上传完之后才判定——命中时那几个分片
+  白传了，但换来的是全程时间重叠。不想要这个代价可以用 `--upload-mode buffer`。
+
 ## 连接
 
 1. 打开[管理面板](http://127.0.0.1:8081/)，输入管理密钥，添加母账号并创建子账号。

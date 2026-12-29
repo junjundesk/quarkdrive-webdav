@@ -12,6 +12,7 @@ use tracing_subscriber::EnvFilter;
 use {signal_hook::consts::signal::*, signal_hook_tokio::Signals};
 
 use cache::Cache;
+use vfs::UploadMode;
 use webdav::{AuthBackend, UserRuntime, WebDavServer};
 use accounts::{AccountRegistry, RuntimeFactory};
 use admin::AdminServer;
@@ -70,7 +71,19 @@ struct Opt {
     /// Read/download buffer size in bytes, defaults to 10MB
     #[arg(short = 'S', long, default_value = "10485760")]
     read_buffer_size: usize,
-    /// Upload buffer size in bytes, defaults to 16MB
+    /// 上传路径：stream = 边收边传（客户端还在发，分片已经往夸克上传，全程不落盘）；
+    /// buffer = 旧行为，全量写临时文件后再传。stream 需要 Content-Length，
+    /// 拿不到时自动退回 buffer。
+    #[arg(long, env = "UPLOAD_MODE", default_value = "stream")]
+    upload_mode: String,
+
+    /// 分片并发数。0 = 自动（用夸克 up_pre 返回的 part_thread，缺失时取 4）。
+    /// 夸克是按连接限速的：单流 ~10 Mbps，4 并发实测能到 300 Mbps。
+    #[arg(long, env = "UPLOAD_CONCURRENCY", default_value = "0")]
+    upload_concurrency: usize,
+
+    /// [已废弃] 保留只为兼容旧部署，上传路径不再读它。
+    /// 流式上传的内存占用由分片大小 × 并发数决定，见 --upload-concurrency。
     #[arg(long, default_value = "16777216")]
     upload_buffer_size: usize,
     /// Directory entries cache size
@@ -186,6 +199,14 @@ async fn main() -> anyhow::Result<()> {
         _ => bail!("tls-cert and tls-key must be specified together."),
     };
 
+    let upload_mode = UploadMode::parse(&opt.upload_mode).ok_or_else(|| {
+        anyhow::anyhow!(
+            "--upload-mode 只能是 stream 或 buffer，收到: {}",
+            opt.upload_mode
+        )
+    })?;
+    info!(mode = ?upload_mode, concurrency = opt.upload_concurrency, "上传模式");
+
     // 构建全局运行时工厂（供多账号 / 分发系统共用）
     let factory = RuntimeFactory {
         cache_size: opt.cache_size,
@@ -201,6 +222,8 @@ async fn main() -> anyhow::Result<()> {
         auto_index: opt.auto_index,
         redirect: opt.redirect,
         strip_prefix: opt.strip_prefix.clone(),
+        upload_mode,
+        upload_concurrency: opt.upload_concurrency,
     };
 
     let mut caches: Vec<Arc<Cache>> = Vec::new();

@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::time;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use base64::{Engine as _, engine::{self, general_purpose}, alphabet};
 
@@ -634,7 +634,8 @@ impl QuarkDrive {
             l_updated_at: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as u64,
             // 上传文件夹？待确认
             dir_name: "".to_string(),
-            parallel_upload:false,
+            // 我们现在真的并发传分片了，让后端按并发模式准备资源。
+            parallel_upload: true,
         };
 
         let res: UpPreResponse = self
@@ -803,11 +804,17 @@ impl QuarkDrive {
             req.obj_key,
             req.upload_id
         );
-        let auth_key = self.auth(&req.auth_info, &auth_meta, &req.task_id).await
+        // 旧实现在这里 `.unwrap()`：auth 失败直接 panic，会把整个 PUT 请求打挂，
+        // 也让上层的重试拿不到错误。
+        let auth_key = self
+            .auth(&req.auth_info, &auth_meta, &req.task_id)
+            .await
             .map_err(|e| {
                 error!(error = %e, "Failed to authenticate and commit upload");
                 e
-            }).unwrap().data.auth_key;
+            })?
+            .data
+            .auth_key;
 
         let commit_url = format!(
             "https://{}.{}/{}?uploadId={}",
@@ -858,6 +865,12 @@ impl QuarkDrive {
         Ok(res)
     }
 
+    /// 上传一个分片到 OSS。返回 `Ok(Some(etag))`；`Ok(None)` 只在 204 时出现（拿不到
+    /// ETag，调用方应按失败处理）。
+    ///
+    /// 重试必须**带上原来的 body 和全部 header**——旧实现在重试分支里只发了
+    /// `.put(url)`，等于上传了一个空分片：要么 OSS 直接拒绝，要么更糟，静默写进一个
+    /// 长度为 0 的分片然后 commit 成功，文件就废了。
     pub async fn up_part(&self, req: UpPartMethodRequest) -> Result<Option<String>> {
         let oss_url = format!(
             "https://{}.{}//{}?partNumber={}&uploadId={}",
@@ -868,61 +881,133 @@ impl QuarkDrive {
             req.upload_id
         );
         let url = reqwest::Url::parse(&oss_url)?;
-        let res = self
-            .client
-            .put(url.clone())
-            .header("Authorization", req.auth_key.clone())
-            .header("Content-Type", req.mime_type.clone())
-            .header("x-oss-date", req.utc_time.clone())
-            .header("x-oss-user-agent", "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit")
-            .header("Referer", REFERER)
-            .body(req.part_bytes)
-            .send().await?;
 
-        match res.error_for_status_ref() {
-            Ok(_) => {
-                if res.status() == StatusCode::NO_CONTENT {
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..PART_ATTEMPTS {
+            if attempt > 0 {
+                // auth_key 绑定了 x-oss-date，签名过期后再拿旧 key 重试没有意义，
+                // 所以这里只做**短**退避；真正的重试由调用方重新 auth 后发起。
+                let backoff = Duration::from_millis(500 * attempt as u64);
+                warn!(
+                    part_number = req.part_number,
+                    attempt,
+                    "upload part retry after {:?}",
+                    backoff
+                );
+                time::sleep(backoff).await;
+            }
+
+            let res = self
+                .client
+                .put(url.clone())
+                .header("Authorization", req.auth_key.clone())
+                .header("Content-Type", req.mime_type.clone())
+                .header("x-oss-date", req.utc_time.clone())
+                .header("x-oss-user-agent", OSS_UA)
+                .header("Referer", REFERER)
+                .body(req.part_bytes.clone())
+                .send()
+                .await;
+
+            let res = match res {
+                Ok(res) => res,
+                Err(err) => {
+                    // 连接层错误（超时 / 断开）可以原样重试，body 是 Bytes，克隆很便宜
+                    debug!(error = %err, url = %url, part_number = req.part_number, "upload part transport error");
+                    last_err = Some(err.into());
+                    continue;
+                }
+            };
+
+            let status = res.status();
+            if status.is_success() {
+                if status == StatusCode::NO_CONTENT {
                     return Ok(None);
                 }
-                let etag = res.headers().get("Etag").unwrap().to_str().unwrap();
-                return Ok(Some(etag.to_string()));
+                return match res.headers().get("Etag").and_then(|v| v.to_str().ok()) {
+                    Some(etag) => Ok(Some(etag.to_string())),
+                    None => Err(anyhow::anyhow!(
+                        "upload part {} succeeded without Etag header",
+                        req.part_number
+                    )),
+                };
             }
-            Err(err) => {
-                let err_msg = res.text().await?;
-                debug!(error = %err_msg, url = %url, "request failed");
-                match err.status() {
-                    Some(
-                        _status_code
-                        @
-                        (StatusCode::REQUEST_TIMEOUT
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::INTERNAL_SERVER_ERROR
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT),
-                    ) => {
-                        time::sleep(Duration::from_secs(2)).await;
-                        let res = self
-                            .client
-                            .put(url)
-                            .send()
-                            .await?
-                            .error_for_status()?;
-                        if res.status() == StatusCode::NO_CONTENT {
-                            return Ok(None);
-                        }
-                        let etag = res.headers().get("Etag").unwrap().to_str().unwrap();
-                        Ok(Some(etag.to_string()))
-                    }
-                    // unexpected error
-                    _ => {
-                        debug!(error = %err, "request failed");
-                        Err(err.into())
-                    }
-                }
+
+            let err_msg = res.text().await.unwrap_or_default();
+            debug!(error = %err_msg, status = %status, url = %url, "upload part failed");
+            let err = anyhow::anyhow!("upload part {} failed: {} {}", req.part_number, status, err_msg);
+            if !is_retryable_status(status) {
+                return Err(err);
             }
+            last_err = Some(err);
         }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("upload part {} failed", req.part_number)))
     }
+
+    /// 放弃一次分片上传（OSS AbortMultipartUpload）。
+    ///
+    /// **尽力而为**：拿不到签名 / OSS 报错都只记日志。分片本身有生命周期，不 abort
+    /// 也会被回收，但显式 abort 能立刻释放对端的空间配额。
+    pub async fn abort_upload(
+        &self,
+        auth_info: &str,
+        task_id: &str,
+        bucket: &str,
+        upload_url: &str,
+        obj_key: &str,
+        upload_id: &str,
+    ) -> Result<()> {
+        let now = chrono::Utc::now();
+        let utc_time = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let auth_meta = format!(
+            "DELETE\n\n\n{utc_time}\nx-oss-date:{utc_time}\nx-oss-user-agent:{OSS_UA}\n/{bucket}/{obj_key}?uploadId={upload_id}",
+            utc_time = utc_time,
+            OSS_UA = OSS_UA,
+            bucket = bucket,
+            obj_key = obj_key,
+            upload_id = upload_id,
+        );
+        let auth_key = self.auth(auth_info, &auth_meta, task_id).await?.data.auth_key;
+
+        let url = reqwest::Url::parse(&format!(
+            "https://{}.{}/{}?uploadId={}",
+            bucket, upload_url, obj_key, upload_id
+        ))?;
+        let res = self
+            .client
+            .delete(url)
+            .header("Authorization", auth_key)
+            .header("x-oss-date", utc_time)
+            .header("x-oss-user-agent", OSS_UA)
+            .header("Referer", REFERER)
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!("abort upload failed: {} {}", status, body));
+        }
+        Ok(())
+    }
+}
+
+/// 单个分片的尝试次数。签名（x-oss-date）有时效，短时间内重试才有意义；
+/// 拿不到结果就交回上层，由上层重新 auth 后再来一轮。
+const PART_ATTEMPTS: u32 = 3;
+
+const OSS_UA: &str = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit";
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
 }
 
 
