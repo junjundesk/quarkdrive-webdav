@@ -1131,6 +1131,18 @@ fn record_part(
     Ok(())
 }
 
+/// 上传成功后等夸克把文件变可见。
+///
+/// `finish` 是**异步**的：返回成功时文件可能还没进目录。旧实现在 `after_flush` 里
+/// 硬等 2 秒；我为了不阻塞 PUT 响应，把它挪成了「后台再失效一次缓存」——结果客户端
+/// PUT 完立刻 GET 会拿到 404（实测 3 次里 1 次）。WebDAV 客户端普遍「PUT 完就读」，
+/// 所以这笔等待必须留在响应路径上，不能挪到后台。
+const VISIBILITY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn wait_until_visible() {
+    tokio::time::sleep(VISIBILITY_WAIT).await;
+}
+
 /// 上传结束后的收尾：删临时文件、删占位、失效目录缓存。
 ///
 /// 目录缓存失效两次：立即一次 + 后台 2 秒后一次。夸克的目录接口有延迟，紧跟在 PUT
@@ -1590,6 +1602,7 @@ impl QuarkDavFile {
                 info!(file_name = %self.file.file_name, "instant upload: hit at up_hash");
                 self.remove_old_file(st).await;
                 self.best_effort_finish(st).await;
+                wait_until_visible().await;
                 return Ok(());
             }
         }
@@ -1601,6 +1614,7 @@ impl QuarkDavFile {
 
         if st.instant || st.early_finish {
             self.best_effort_finish(st).await;
+            wait_until_visible().await;
             return Ok(());
         }
 
@@ -1657,6 +1671,7 @@ impl QuarkDavFile {
                 error!(file_name = %self.file.file_name, error = %err, "finish upload failed");
                 FsError::GeneralFailure
             })?;
+        wait_until_visible().await;
         Ok(())
     }
 
@@ -1799,6 +1814,7 @@ impl QuarkDavFile {
         if res.data.finish {
             // 秒传
             info!(file_name = %self.file.file_name, "instant upload: hit at up_pre");
+            wait_until_visible().await;
             self.finish_cleanup().await;
             return Ok(());
         }
@@ -1837,6 +1853,7 @@ impl QuarkDavFile {
         })?;
         if res.data.finish {
             info!(file_name = %self.file.file_name, "instant upload: hit at up_hash");
+            wait_until_visible().await;
             self.finish_cleanup().await;
             return Ok(());
         }
@@ -1971,6 +1988,7 @@ impl QuarkDavFile {
                 })?;
             }
 
+            wait_until_visible().await;
             finish_upload_cleanup(fs, parent_path, file_name, parent_dir, Some(temp_path)).await;
             Ok::<(), FsError>(())
         });
@@ -2125,6 +2143,7 @@ impl QuarkDavFile {
         drop(file);
 
         self.upload_chunk().await?;
+        wait_until_visible().await;
         self.finish_cleanup().await;
 
         Ok(())
