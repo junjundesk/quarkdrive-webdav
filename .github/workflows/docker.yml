@@ -1,75 +1,101 @@
-name: Build and Push Docker image
+name: Docker
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+      - LICENSE
+      - docker/Dockerfile
+      - .dockerignore
+      - .github/workflows/docker.yml
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-
+    if: github.event_name == 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          persist-credentials: false
 
-      - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
-
-      - name: 缓存 Cargo 依赖
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: docker-musl
-
-      - name: 安装交叉编译工具链
-        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
-
-      - name: 编译 amd64
-        run: cargo build --release --target x86_64-unknown-linux-musl
-
-      - name: 交叉编译 arm64
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target aarch64-unknown-linux-musl
-
-      - name: 准备二进制文件
+      - name: 编译本仓库镜像
         run: |
-          mkdir -p bin/amd64 bin/arm64
-          cp target/x86_64-unknown-linux-musl/release/quarkdrive-webdav bin/amd64/
-          cp target/aarch64-unknown-linux-musl/release/quarkdrive-webdav bin/arm64/
-          strip bin/amd64/quarkdrive-webdav
-          aarch64-linux-gnu-strip bin/arm64/quarkdrive-webdav
+          docker build --provenance=false -f docker/Dockerfile -t "$IMAGE:latest" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE:latest")" = "$ARCH"
 
-      - name: 设置 Docker 镜像标签
-        id: vars
+      - name: 验证管理面板、WebDAV 和数据卷
         run: |
-          ref="${{ github.ref }}"
-          if [[ "$ref" == "refs/heads/main" ]]; then
-            echo "tag=latest" >> $GITHUB_OUTPUT
-          elif [[ "$ref" == refs/tags/* ]]; then
-            echo "tag=${ref#refs/tags/}" >> $GITHUB_OUTPUT
-          elif [[ "$ref" == refs/heads/* ]]; then
-            echo "tag=${ref#refs/heads/}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=latest" >> $GITHUB_OUTPUT
-          fi
+          docker run -d --name smoke -v smoke-data:/data \
+            -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
+            -e ADMIN_ADDR=0.0.0.0:8081 -e STATE_FILE=/data/state.json \
+            -e ADMIN_KEY=ci-only "$IMAGE:latest"
+          trap 'docker logs smoke; docker rm -f smoke' EXIT
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 1 http://127.0.0.1:8081/ -o /dev/null
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/)" = 401
+          docker exec -u app smoke sh -c 'test -s /data/state.json'
 
-      - name: 登录 GitHub 容器注册表
-        uses: docker/login-action@v3
+      - name: 导出离线镜像
+        shell: bash
+        run: docker save "$IMAGE:latest" | gzip -1 > "quarkdrive-webdav-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quarkdrive-webdav-${{ matrix.arch }}
+          path: quarkdrive-webdav-${{ matrix.arch }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 设置 Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: 构建并推送多架构 Docker 镜像
+      - name: 推送架构镜像
         run: |
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            -t ghcr.io/${{ github.repository_owner }}/quarkdrive-webdav:${{ steps.vars.outputs.tag }} \
-            --push \
-            -f docker/Dockerfile .
+          docker tag "$IMAGE:latest" "$IMAGE:$GITHUB_SHA-$ARCH"
+          docker push "$IMAGE:$GITHUB_SHA-$ARCH"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 合并多架构镜像，仅默认分支更新 latest
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          tags=(-t "$IMAGE:sha-${GITHUB_SHA::12}")
+          if [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            tags+=(-t "$IMAGE:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
+          docker buildx imagetools inspect "$IMAGE:sha-${GITHUB_SHA::12}"
