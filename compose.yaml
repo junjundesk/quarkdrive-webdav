@@ -1,0 +1,19 @@
+services:
+  webdav:
+    image: ghcr.io/junjundesk/quarkdrive-webdav:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    environment:
+      ADMIN_KEY: "${ADMIN_KEY:?请先设置 ADMIN_KEY}"
+      ADMIN_ADDR: 0.0.0.0:8081
+      STATE_FILE: /data/state.json
+    volumes:
+      - webdav-data:/data
+
+volumes:
+  webdav-data:

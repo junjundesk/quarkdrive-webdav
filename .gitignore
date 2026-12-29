@@ -21,3 +21,6 @@ target/
 .idea/
 temp
 .DS_Store
+
+# Docker Compose 本地管理密钥
+.env
