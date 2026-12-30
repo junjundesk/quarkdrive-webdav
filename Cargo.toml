@@ -13,7 +13,8 @@ readme = "README.md"
 [dependencies]
 #quick-xml = { version = "0.38.0", features = ["serde","serialize"] }
 md5 = "0.7.0"
-sha1 = "0.10.0"
+# OSS 并行分片需要 RustCrypto 的 SerializableState（见 src/drive/part_hash.rs）。
+sha1 = { version = "=0.11.0", default-features = false }
 #log = "0.4"
 #env_logger = "0.10"
 dav-server = { version = "0.8.0", default-features = false, features = ["hyper"] }

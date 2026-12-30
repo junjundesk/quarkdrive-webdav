@@ -168,6 +168,8 @@ pub struct FinishRequest {
 
 pub struct UpPartMethodRequest {
     pub auth_key: String,
+    /// The exact value included in the authorization request, including on retries.
+    pub hash_ctx: Option<String>,
     pub mime_type: String,
     pub utc_time: String,
     pub bucket: String,

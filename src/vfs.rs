@@ -1,6 +1,7 @@
 use std::fmt::{Debug, Formatter};
 use std::io::{SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,6 +32,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::drive::model::{Callback, UpAuthAndCommitRequest, UpPartMethodRequest};
+use crate::drive::part_hash::{BLOCK_SIZE, PartHasher};
 use tokio::io::AsyncReadExt;
 
 #[derive(Clone)]
@@ -87,15 +89,18 @@ const MAX_PART_SIZE: usize = 64 * 1024 * 1024;
 /// 至少保留 1——小内存机器上不能因为一个 64MB 分片 × 8 并发就吃掉半个 G。
 const MAX_INFLIGHT_BYTES: usize = 256 * 1024 * 1024;
 
-/// 默认分片并发。
-///
-/// **1 = 串行**，与线上验证过的行为一致。下载侧的实测（单流 ~10 Mbps、4 并发
-/// 303 Mbps，见 prefetch.rs 文件头）说明并发理论上收益巨大，但上传侧没能验证：
-/// 夸克 OSS 的 multipart 目前不允许我们并发传分片（见 `up_pre` 里 `parallel_upload`
-/// 的注释），所以默认不开。`--upload-concurrency` 留作以后后端放开时的开关。
+/// 兼容已有部署：仅显式设置 2..8 或 max 时开启 OSS 并行协议。
 const DEFAULT_PART_CONCURRENCY: usize = 1;
-/// 并发上限。下载侧实测 8 并发反而掉速，上传同样别贪。
 const MAX_PART_CONCURRENCY: usize = 8;
+
+pub(crate) fn parse_upload_concurrency(value: &str) -> Result<usize, String> {
+    if value.trim().eq_ignore_ascii_case("max") {
+        return Ok(MAX_PART_CONCURRENCY);
+    }
+    value.trim().parse::<usize>()
+        .map(|n| n.min(MAX_PART_CONCURRENCY))
+        .map_err(|_| "并发数应为非负整数或 max".to_string())
+}
 
 /// 全局在途分片上传数上限（跨所有连接 / 所有文件）。
 ///
@@ -119,6 +124,8 @@ fn plan_parts(total: u64, given: u64) -> (usize, u64) {
     } else {
         given
     };
+    // 非尾片对齐到 SHA-1 块，下一片的 OSS 上下文才没有未处理的残余字节。
+    let part_size = part_size.next_multiple_of(BLOCK_SIZE);
     // 0 字节文件也要传一个空分片，否则 commit 阶段没有 Part 可引用
     let part_count = if total == 0 {
         1
@@ -128,11 +135,7 @@ fn plan_parts(total: u64, given: u64) -> (usize, u64) {
     (part_size, part_count)
 }
 
-/// 算出分片并发度：显式配置 > 后端建议 > 默认值，再被内存上界压一道。
-///
-/// `part_thread`（后端建议值）**故意不参与决策**：并发分片在夸克 OSS 上目前是坏的
-/// （见 `up_pre` 里 `parallel_upload` 的注释），不能因为后端给了一个建议值就悄悄
-/// 打开。要并发必须显式传 `--upload-concurrency`，由使用者自己承担验证责任。
+/// 显式设置并发度，再按在途分片的内存上界限制。
 fn plan_concurrency(configured: usize, part_size: usize) -> usize {
     let mut concurrency = if configured > 0 {
         configured
@@ -221,7 +224,7 @@ impl QuarkDriveFileSystem {
         self
     }
 
-    /// 0 = 串行（默认）。并发分片在夸克 OSS 上目前会失败，见 `parallel_upload` 的注释。
+    /// 0 或 1 保持串行，2..8 启用并行上传协议。
     pub fn set_upload_concurrency(&mut self, concurrency: usize) -> &mut Self {
         self.upload_concurrency = concurrency;
         self
@@ -581,8 +584,10 @@ impl DavFileSystem for QuarkDriveFileSystem {
             let mut file = self.get_file(path.clone()).await.unwrap_or_else(|_| Option::None);
             if file.is_none() {
                 let parent_path = path.parent().ok_or(FsError::NotFound)?;
+                // 其他文件的在途占位不能让本次 PUT 误判为覆盖写（204 / 412）。
+                let name = path.file_name().ok_or(FsError::NotFound)?.to_string_lossy();
                 file = self.list_uploading_files(parent_path.to_str().unwrap())
-                    .first().cloned();
+                    .into_iter().find(|entry| entry.file_name == name);
 
             };
 
@@ -915,9 +920,17 @@ enum PartOutcome {
     Finished,
 }
 
+/// 只统计同一文件正在进行的 OSS PUT，不包含等待槽位、取签名的任务。
+#[derive(Default)]
+struct PartStats {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
 /// 分片上传需要的、可以跨任务克隆的上下文。
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct PartContext {
+    stats: Arc<PartStats>,
     auth_info: String,
     task_id: String,
     upload_id: String,
@@ -938,6 +951,7 @@ async fn upload_one_part(
     ctx: &PartContext,
     part_number: u32,
     bytes: Bytes,
+    hash_ctx: Option<String>,
 ) -> Result<PartOutcome, anyhow::Error> {
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..PART_TASK_ATTEMPTS {
@@ -958,13 +972,17 @@ async fn upload_one_part(
                 &ctx.obj_key,
                 part_number,
                 &ctx.upload_id,
+                hash_ctx.as_deref(),
             )
             .await?;
         let auth_res = drive.auth(&ctx.auth_info, &auth_meta, &ctx.task_id).await?;
 
+        let active = ctx.stats.active.fetch_add(1, Ordering::Relaxed) + 1;
+        ctx.stats.peak.fetch_max(active, Ordering::Relaxed);
         let res = drive
             .up_part(UpPartMethodRequest {
                 auth_key: auth_res.data.auth_key,
+                hash_ctx: hash_ctx.clone(),
                 mime_type: ctx.mime_type.clone(),
                 utc_time,
                 bucket: ctx.bucket.clone(),
@@ -975,6 +993,7 @@ async fn upload_one_part(
                 part_bytes: bytes.clone(),
             })
             .await;
+        ctx.stats.active.fetch_sub(1, Ordering::Relaxed);
 
         match res {
             Ok(Some(etag)) if etag == "finish" => return Ok(PartOutcome::Finished),
@@ -998,6 +1017,8 @@ async fn upload_one_part(
 /// 一次流式上传的全部状态。
 struct StreamUpload {
     ctx: PartContext,
+    hasher: PartHasher,
+    parallel: bool,
     callback: Callback,
     part_size: usize,
     /// `Content-Length` 给出的总大小。
@@ -1031,6 +1052,8 @@ impl StreamUpload {
     ) -> Self {
         Self {
             ctx,
+            hasher: PartHasher::default(),
+            parallel: false,
             callback: Callback {
                 callback_url: String::new(),
                 callback_body: String::new(),
@@ -1058,8 +1081,11 @@ impl StreamUpload {
             .acquire_owned()
             .await
             .map_err(|_| FsError::GeneralFailure)?;
+        self.reap()?;
         let part_number = self.next_part;
         self.next_part += 1;
+        // 在有序生产端按 OSS 分片而非 HTTP frame 计算。重试复用快照，不重复更新哈希。
+        let hash_ctx = self.hasher.push(&bytes, self.parallel);
 
         let ctx = self.ctx.clone();
         let drive = drive.clone();
@@ -1068,7 +1094,7 @@ impl StreamUpload {
             let _global = upload_slots().acquire().await.ok();
             // 本次上传的槽位：任务结束才归还
             let _permit = permit;
-            let res = upload_one_part(&drive, &ctx, part_number, bytes)
+            let res = upload_one_part(&drive, &ctx, part_number, bytes, hash_ctx)
                 .await
                 .map_err(|e| e.to_string());
             (part_number, res)
@@ -1371,23 +1397,16 @@ impl QuarkDavFile {
                 total,
                 old_fid,
                 false,
-                PartContext {
-                    auth_info: String::new(),
-                    task_id: String::new(),
-                    upload_id: String::new(),
-                    upload_url: String::new(),
-                    bucket: String::new(),
-                    obj_key: String::new(),
-                    mime_type: String::new(),
-                },
+                PartContext::default(),
             ));
             return Ok(true);
         }
 
+        let parallel = self.fs.upload_concurrency > 1 && total > 0;
         let res = self
             .fs
             .drive
-            .up_pre(&self.file.file_name, total, &self.parent_file_id)
+            .up_pre(&self.file.file_name, total, &self.parent_file_id, parallel)
             .await
             .map_err(|err| {
                 error!(file_name = %self.file.file_name, error = %err, "create file with proof failed");
@@ -1405,11 +1424,10 @@ impl QuarkDavFile {
                 PartContext {
                     auth_info: res.data.auth_info,
                     task_id: res.data.task_id,
-                    upload_id: String::new(),
-                    upload_url: String::new(),
                     bucket: res.data.bucket,
                     obj_key: res.data.obj_key,
                     mime_type: res.data.format_type,
+                    ..Default::default()
                 },
             ));
             return Ok(true);
@@ -1448,7 +1466,10 @@ impl QuarkDavFile {
 
         self.file.fid = res.data.fid.clone();
         self.stream = Some(StreamUpload {
+            hasher: PartHasher::default(),
+            parallel,
             ctx: PartContext {
+                stats: Arc::default(),
                 auth_info: res.data.auth_info,
                 task_id: res.data.task_id,
                 upload_id,
@@ -1462,7 +1483,7 @@ impl QuarkDavFile {
             total,
             received: 0,
             next_part: 1,
-            part_buf: BytesMut::with_capacity(part_size),
+            part_buf: BytesMut::with_capacity(total.min(part_size as u64) as usize),
             etags: vec![None; part_count as usize],
             inflight: JoinSet::new(),
             slots: Arc::new(Semaphore::new(concurrency)),
@@ -1479,7 +1500,6 @@ impl QuarkDavFile {
         let QuarkDavFile {
             stream,
             md5_ctx,
-            sha1_ctx,
             fs,
             ..
         } = self;
@@ -1489,11 +1509,17 @@ impl QuarkDavFile {
             return Ok(());
         }
         md5_ctx.consume(&bytes);
-        sha1_ctx.update(&bytes);
-        st.part_buf.extend_from_slice(&bytes);
-        while st.part_buf.len() >= st.part_size {
-            let part = st.part_buf.split_to(st.part_size).freeze();
-            st.dispatch(&fs.drive, part).await?;
+        let mut remaining = bytes.as_ref();
+        while !remaining.is_empty() {
+            let n = remaining.len().min(st.part_size - st.part_buf.len());
+            st.part_buf.extend_from_slice(&remaining[..n]);
+            remaining = &remaining[n..];
+            if st.part_buf.len() == st.part_size {
+                let part = st.part_buf.split().freeze();
+                st.dispatch(&fs.drive, part).await?;
+                let left = st.total.saturating_sub((st.next_part as u64 - 1) * st.part_size as u64);
+                st.part_buf.reserve(left.min(st.part_size as u64) as usize);
+            }
         }
         // 收掉已经跑完的任务：早发现失败，也早释放内存
         st.reap()?;
@@ -1574,7 +1600,13 @@ impl QuarkDavFile {
             );
             return Err(FsError::GeneralFailure);
         }
-        self.stream_commit(st).await
+        self.stream_commit(st).await?;
+        if !st.discard && st.etags.len() > 1 {
+            info!(bytes = st.total, part_size = st.part_size, parts = st.etags.len(),
+                concurrency = st.slots.available_permits(),
+                peak_puts = st.ctx.stats.peak.load(Ordering::Relaxed), "stream upload complete");
+        }
+        Ok(())
     }
 
     async fn stream_commit(&mut self, st: &StreamUpload) -> Result<(), FsError> {
@@ -1588,7 +1620,7 @@ impl QuarkDavFile {
         //    命中就跳过 commit（分片白传了，但换来的是全程时间重叠）。
         if !st.instant && !st.early_finish {
             let md5 = format!("{:x}", self.md5_ctx.clone().compute());
-            let sha1 = format!("{:x}", self.sha1_ctx.clone().finalize());
+            let sha1 = st.hasher.hex();
             let res = self
                 .fs
                 .drive
@@ -1754,7 +1786,7 @@ impl QuarkDavFile {
         let size = self.upload_state.size;
 
         // Compute final SHA-1 and MD5 (all data has been written)
-        let sha1 = format!("{:x}", self.sha1_ctx.clone().finalize());
+        let sha1 = hex::encode(self.sha1_ctx.clone().finalize());
         let md5 = format!("{:x}", self.md5_ctx.clone().compute());
 
         // 旧文件先只**比对**，不删：落盘模式要先把分片传完才能动它，
@@ -1805,11 +1837,11 @@ impl QuarkDavFile {
             }
         }
 
-        // up_pre
+        let parallel = self.fs.upload_concurrency > 1 && size > 0;
         let res = self
             .fs
             .drive
-            .up_pre(&self.file.file_name, size, &self.parent_file_id)
+            .up_pre(&self.file.file_name, size, &self.parent_file_id, parallel)
             .await
             .map_err(|err| {
                 error!(file_name = %self.file.file_name, error = %err, "create file with proof failed");
@@ -1841,9 +1873,8 @@ impl QuarkDavFile {
 
         self.file.fid = res.data.fid.clone();
 
-        self.upload_state.chunk_size = res.metadata.part_size;
-        let chunk_count =
-            size / res.metadata.part_size + if size % res.metadata.part_size != 0 { 1 } else { 0 };
+        let (chunk_size, chunk_count) = plan_parts(size, res.metadata.part_size);
+        self.upload_state.chunk_size = chunk_size as u64;
         self.upload_state.chunk_count = chunk_count;
         let Some(upload_id) = res.data.upload_id else {
             error!("create file with proof failed: missing upload_id");
@@ -1898,6 +1929,7 @@ impl QuarkDavFile {
             let mut early_finish = false;
 
             let ctx = PartContext {
+                stats: Arc::default(),
                 auth_info: upload_state.auth_info.clone(),
                 task_id: upload_state.task_id.clone(),
                 upload_id: upload_state.upload_id.clone(),
@@ -1907,8 +1939,8 @@ impl QuarkDavFile {
                 mime_type: upload_state.mime_type.clone(),
             };
 
-            // 顺序读盘（磁盘顺序读很快），并发上传。和流式路径共用 upload_one_part：
-            // 夸克按连接限速，串行 PUT 会被压在 ~10 Mbps。
+            // 收到 up_pre 才知道分片边界。并行模式在顺序读盘时生成各片上下文。
+            let mut hasher = PartHasher::default();
             let slots = Arc::new(Semaphore::new(concurrency));
             let mut inflight: JoinSet<(u32, Result<PartOutcome, String>)> = JoinSet::new();
 
@@ -1927,6 +1959,7 @@ impl QuarkDavFile {
                         FsError::GeneralFailure
                     })?;
 
+                    let hash_ctx = if parallel { hasher.push(&buf, true) } else { None };
                     let permit = slots
                         .clone()
                         .acquire_owned()
@@ -1937,7 +1970,7 @@ impl QuarkDavFile {
                     inflight.spawn(async move {
                         let _global = upload_slots().acquire().await.ok();
                         let _permit = permit;
-                        let res = upload_one_part(&drive, &ctx, chunk_idx as u32, Bytes::from(buf))
+                        let res = upload_one_part(&drive, &ctx, chunk_idx as u32, Bytes::from(buf), hash_ctx)
                             .await
                             .map_err(|e| e.to_string());
                         (chunk_idx as u32, res)
@@ -1996,6 +2029,10 @@ impl QuarkDavFile {
             }
 
             wait_until_visible().await;
+            if chunk_count > 1 {
+                info!(bytes = upload_state.size, part_size = chunk_size, parts = chunk_count,
+                    concurrency, peak_puts = ctx.stats.peak.load(Ordering::Relaxed), "buffer upload complete");
+            }
             finish_upload_cleanup(fs, parent_path, file_name, parent_dir, Some(temp_path)).await;
             Ok::<(), FsError>(())
         });
@@ -2065,7 +2102,7 @@ impl QuarkDavFile {
         let res = self
             .fs
             .drive
-            .up_pre(&self.file.file_name, 0, &self.parent_file_id)
+            .up_pre(&self.file.file_name, 0, &self.parent_file_id, false)
             .await
             .map_err(|err| {
                 error!(file_name = %self.file.file_name, error = %err, "create file with proof failed");
@@ -2172,6 +2209,7 @@ impl QuarkDavFile {
         let mut etags: Vec<Option<String>> = vec![None; chunk_count as usize];
 
         let ctx = PartContext {
+            stats: Arc::default(),
             auth_info: self.upload_state.auth_info.clone(),
             task_id: self.upload_state.task_id.clone(),
             upload_id: self.upload_state.upload_id.clone(),
@@ -2196,7 +2234,7 @@ impl QuarkDavFile {
                 FsError::GeneralFailure
             })?;
 
-            let outcome = upload_one_part(&self.fs.drive, &ctx, chunk_idx as u32, Bytes::from(buf))
+            let outcome = upload_one_part(&self.fs.drive, &ctx, chunk_idx as u32, Bytes::from(buf), None)
                 .await
                 .map_err(|err| {
                     error!(file_name = %self.file.file_name, error = %err, "upload chunk failed");
@@ -2635,7 +2673,25 @@ mod tests {
         assert_eq!(plan_concurrency(2, 8 * 1024 * 1024), 2);
         // 不传 → 默认值（当前是 1 = 串行，见 DEFAULT_PART_CONCURRENCY 的注释）
         assert_eq!(plan_concurrency(0, 8 * 1024 * 1024), DEFAULT_PART_CONCURRENCY);
-        assert_eq!(DEFAULT_PART_CONCURRENCY, 1, "默认必须串行：并发分片在夸克 OSS 上未验证");
+        assert_eq!(DEFAULT_PART_CONCURRENCY, 1);
+        assert_eq!(parse_upload_concurrency("max").unwrap(), 8);
+        assert_eq!(parse_upload_concurrency("2").unwrap(), 2);
+        assert_eq!(parse_upload_concurrency("0").unwrap(), 0);
+        assert!(parse_upload_concurrency("-1").is_err());
+    }
+
+    #[test]
+    fn test_parallel_part_alignment_and_out_of_order_results() {
+        let (size, count) = plan_parts(3 * MIN_PART_SIZE as u64, MIN_PART_SIZE as u64 + 1);
+        assert_eq!(size % BLOCK_SIZE, 0);
+        assert_eq!(count, 3);
+        let mut etags = vec![None; 3];
+        let mut early = false;
+        for n in [3, 1, 2] {
+            record_part(&mut etags, &mut early, Ok((n, Ok(PartOutcome::Etag(n.to_string()))))).unwrap();
+        }
+        assert_eq!(etags, ["1", "2", "3"].map(|s| Some(s.to_owned())));
+        assert!(!early);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use headers::Cookie;
 use moka::future::FutureExt;
 
 pub mod model;
+pub(crate) mod part_hash;
 
 pub use model::{QuarkFile};
 
@@ -620,7 +621,9 @@ impl QuarkDrive {
         ))
     }
 
-    pub async fn up_pre(&self, file_name: &str, size: u64, pdir_fid: &str) -> Result<UpPreResponse> {
+    pub async fn up_pre(
+        &self, file_name: &str, size: u64, pdir_fid: &str, parallel_upload: bool,
+    ) -> Result<UpPreResponse> {
 
         let format_type = get_format_type(file_name);
 
@@ -634,12 +637,8 @@ impl QuarkDrive {
             l_updated_at: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as u64,
             // 上传文件夹？待确认
             dir_name: "".to_string(),
-            // **必须保持 false。** 实测改成 true 后，OSS 对第 2 片及之后返回
-            // `NoHashContext`（"Has No Hash Context in Parallel Multipart file"），
-            // 48 MB 文件上传直接失败——buffer 模式（up_hash 在分片之前）也一样，
-            // 所以不是调用顺序的问题，是这个开关本身要求一种我们没有提供的
-            // hash context。
-            parallel_upload: false,
+            // 并行任务从第 2 片开始必须同时签名并发送 X-Oss-Hash-Ctx。
+            parallel_upload,
         };
 
         let res: UpPreResponse = self
@@ -691,17 +690,14 @@ impl QuarkDrive {
         obj_key: &str,
         part_number: u32,
         upload_id: &str,
+        hash_ctx: Option<&str>,
     ) -> Result<String> {
-        let r = format!(
-            "PUT\n\n{mime_type}\n{utc_time}\nx-oss-date:{utc_time}\nx-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit\n/{bucket}/{obj_key}?partNumber={part_number}&uploadId={upload_id}",
-            mime_type = mime_type,
-            utc_time = utc_time,
-            bucket = bucket,
-            obj_key = obj_key,
-            part_number = part_number,
-            upload_id = upload_id
-        );
-        Ok(r)
+        let hash_header = hash_ctx
+            .map(|value| format!("x-oss-hash-ctx:{value}\n"))
+            .unwrap_or_default();
+        Ok(format!(
+            "PUT\n\n{mime_type}\n{utc_time}\nx-oss-date:{utc_time}\n{hash_header}x-oss-user-agent:{OSS_UA}\n/{bucket}/{obj_key}?partNumber={part_number}&uploadId={upload_id}"
+        ))
     }
 
     pub fn up_commit_auth_meta(
@@ -877,7 +873,7 @@ impl QuarkDrive {
     /// 长度为 0 的分片然后 commit 成功，文件就废了。
     pub async fn up_part(&self, req: UpPartMethodRequest) -> Result<Option<String>> {
         let oss_url = format!(
-            "https://{}.{}//{}?partNumber={}&uploadId={}",
+            "https://{}.{}/{}?partNumber={}&uploadId={}",
             req.bucket,
             req.upload_url, // 去掉 https://
             req.obj_key,
@@ -901,7 +897,7 @@ impl QuarkDrive {
                 time::sleep(backoff).await;
             }
 
-            let res = self
+            let mut request = self
                 .client
                 .put(url.clone())
                 .header("Authorization", req.auth_key.clone())
@@ -909,9 +905,11 @@ impl QuarkDrive {
                 .header("x-oss-date", req.utc_time.clone())
                 .header("x-oss-user-agent", OSS_UA)
                 .header("Referer", REFERER)
-                .body(req.part_bytes.clone())
-                .send()
-                .await;
+                .body(req.part_bytes.clone());
+            if let Some(value) = &req.hash_ctx {
+                request = request.header("x-oss-hash-ctx", value);
+            }
+            let res = request.send().await;
 
             let res = match res {
                 Ok(res) => res,
@@ -1113,6 +1111,7 @@ mod tests {
                 "test-obj-key",
                 1,
                 "test-upload-id",
+                None,
             )
             .await
             .unwrap();
@@ -1124,6 +1123,14 @@ mod tests {
         assert!(result.contains("test-obj-key"));
         assert!(result.contains("partNumber=1"));
         assert!(result.contains("uploadId=test-upload-id"));
+        assert!(!result.contains("x-oss-hash-ctx"));
+
+        let parallel = drive.up_part_auth_meta(
+            "application/octet-stream", "date", "bucket", "key", 2, "id", Some("context=="),
+        ).await.unwrap();
+        assert_eq!(parallel, format!(
+            "PUT\n\napplication/octet-stream\ndate\nx-oss-date:date\nx-oss-hash-ctx:context==\nx-oss-user-agent:{OSS_UA}\n/bucket/key?partNumber=2&uploadId=id"
+        ));
     }
 
     // --- Integration tests (require QUARK_COOKIE) ---
@@ -1553,7 +1560,7 @@ mod tests {
         let drive = create_drive_from_env();
         // Test upload preparation (up_pre)
         let file_name = format!("_test_upload_{}.txt", chrono::Utc::now().timestamp_millis());
-        let res = drive.up_pre(&file_name, 11, "0").await.unwrap();
+        let res = drive.up_pre(&file_name, 11, "0", false).await.unwrap();
 
         assert!(!res.data.task_id.is_empty(), "task_id should not be empty");
         assert!(!res.data.obj_key.is_empty(), "obj_key should not be empty");

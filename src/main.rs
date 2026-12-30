@@ -77,9 +77,8 @@ struct Opt {
     #[arg(long, env = "UPLOAD_MODE", default_value = "stream")]
     upload_mode: String,
 
-    /// 分片并发数。0 = 自动（用夸克 up_pre 返回的 part_thread，缺失时取 4）。
-    /// 夸克是按连接限速的：单流 ~10 Mbps，4 并发实测能到 300 Mbps。
-    #[arg(long, env = "UPLOAD_CONCURRENCY", default_value = "0")]
+    /// 单文件分片并发数。0 或 1 = 串行，max = 8，受在途分片内存上限约束。
+    #[arg(long, env = "UPLOAD_CONCURRENCY", default_value = "0", value_parser = vfs::parse_upload_concurrency)]
     upload_concurrency: usize,
 
     /// [已废弃] 保留只为兼容旧部署，上传路径不再读它。
