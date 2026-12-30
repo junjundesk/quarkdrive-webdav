@@ -35,6 +35,9 @@ use crate::drive::model::{Callback, UpAuthAndCommitRequest, UpPartMethodRequest}
 use crate::drive::part_hash::{BLOCK_SIZE, PartHasher};
 use tokio::io::AsyncReadExt;
 
+mod visibility;
+use visibility::wait_until_visible;
+
 #[derive(Clone)]
 pub struct QuarkDriveFileSystem {
     pub(crate) drive: QuarkDrive,
@@ -1157,23 +1160,8 @@ fn record_part(
     Ok(())
 }
 
-/// 上传成功后等夸克把文件变可见。
-///
-/// `finish` 是**异步**的：返回成功时文件可能还没进目录。旧实现在 `after_flush` 里
-/// 硬等 2 秒；我为了不阻塞 PUT 响应，把它挪成了「后台再失效一次缓存」——结果客户端
-/// PUT 完立刻 GET 会拿到 404（实测 3 次里 1 次）。WebDAV 客户端普遍「PUT 完就读」，
-/// 所以这笔等待必须留在响应路径上，不能挪到后台。
-const VISIBILITY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-async fn wait_until_visible() {
-    tokio::time::sleep(VISIBILITY_WAIT).await;
-}
-
 /// 上传结束后的收尾：删临时文件、删占位、失效目录缓存。
-///
-/// 目录缓存失效两次：立即一次 + 后台 2 秒后一次。夸克的目录接口有延迟，紧跟在 PUT
-/// 后面的 PROPFIND 可能还读到旧列表；而两次都不阻塞 PUT 的响应（旧实现是在
-/// flush 里硬等 2 秒）。
+/// 可见性检查不写入缓存。立即失效一次，后台 2 秒后再失效一次，避免留存旧列表。
 async fn finish_upload_cleanup(
     fs: QuarkDriveFileSystem,
     parent_path: String,
@@ -1413,10 +1401,11 @@ impl QuarkDavFile {
                 FsError::GeneralFailure
             })?;
 
+        self.file.fid = res.data.fid;
+        self.file.size = total;
         if res.data.finish {
             // 秒传：up_pre 阶段就命中了
             info!(file_name = %self.file.file_name, "instant upload: hit at up_pre");
-            self.file.fid = res.data.fid.clone();
             self.stream = Some(StreamUpload::discarding(
                 total,
                 old_fid,
@@ -1464,7 +1453,6 @@ impl QuarkDavFile {
             "streaming upload started"
         );
 
-        self.file.fid = res.data.fid.clone();
         self.stream = Some(StreamUpload {
             hasher: PartHasher::default(),
             parallel,
@@ -1601,6 +1589,10 @@ impl QuarkDavFile {
             return Err(FsError::GeneralFailure);
         }
         self.stream_commit(st).await?;
+        // 秒传也要确认可见；只有跳过同大小文件时没有新文件。
+        if !st.discard || st.instant {
+            wait_until_visible(&self.fs.drive, &self.file, st.old_fid.as_deref()).await;
+        }
         if !st.discard && st.etags.len() > 1 {
             info!(bytes = st.total, part_size = st.part_size, parts = st.etags.len(),
                 concurrency = st.slots.available_permits(),
@@ -1634,7 +1626,6 @@ impl QuarkDavFile {
                 info!(file_name = %self.file.file_name, "instant upload: hit at up_hash");
                 self.remove_old_file(st).await;
                 self.best_effort_finish(st).await;
-                wait_until_visible().await;
                 return Ok(());
             }
         }
@@ -1646,7 +1637,6 @@ impl QuarkDavFile {
 
         if st.instant || st.early_finish {
             self.best_effort_finish(st).await;
-            wait_until_visible().await;
             return Ok(());
         }
 
@@ -1703,7 +1693,6 @@ impl QuarkDavFile {
                 error!(file_name = %self.file.file_name, error = %err, "finish upload failed");
                 FsError::GeneralFailure
             })?;
-        wait_until_visible().await;
         Ok(())
     }
 
@@ -1782,6 +1771,12 @@ impl QuarkDavFile {
         .await;
     }
 
+    /// 落盘与空文件的成功出口。跳过上传、失败清理不走可见性检查。
+    async fn finish_visible_upload(&mut self, old_fid: Option<&str>) {
+        wait_until_visible(&self.fs.drive, &self.file, old_fid).await;
+        self.finish_cleanup().await;
+    }
+
     async fn do_flush(&mut self) -> Result<(), FsError> {
         let size = self.upload_state.size;
 
@@ -1848,12 +1843,13 @@ impl QuarkDavFile {
                 FsError::GeneralFailure
             })?;
 
+        self.file.fid = res.data.fid;
+        self.file.size = size;
         if res.data.finish {
             // 秒传
             info!(file_name = %self.file.file_name, "instant upload: hit at up_pre");
             self.finish_task(&res.data.task_id, &res.data.obj_key).await;
-            wait_until_visible().await;
-            self.finish_cleanup().await;
+            self.finish_visible_upload(old_fid.as_deref()).await;
             return Ok(());
         }
         self.upload_state.auth_info = res.data.auth_info;
@@ -1870,8 +1866,6 @@ impl QuarkDavFile {
         if res.data.format_type != "" {
             self.upload_state.mime_type = res.data.format_type;
         }
-
-        self.file.fid = res.data.fid.clone();
 
         let (chunk_size, chunk_count) = plan_parts(size, res.metadata.part_size);
         self.upload_state.chunk_size = chunk_size as u64;
@@ -1891,8 +1885,7 @@ impl QuarkDavFile {
         if res.data.finish {
             info!(file_name = %self.file.file_name, "instant upload: hit at up_hash");
             self.finish_task(&self.upload_state.task_id, &self.upload_state.obj_key).await;
-            wait_until_visible().await;
-            self.finish_cleanup().await;
+            self.finish_visible_upload(old_fid.as_deref()).await;
             return Ok(());
         }
 
@@ -1912,6 +1905,7 @@ impl QuarkDavFile {
         // If the client disconnects (e.g. timeout), the spawned task continues uploading.
         let drive = self.fs.drive.clone();
         let upload_state = self.upload_state.clone();
+        let uploaded = self.file.clone();
         let file_name = self.file.file_name.clone();
         let parent_path = self.file.parent_path.clone().unwrap_or_default();
         let parent_dir = self.parent_dir.clone();
@@ -2028,7 +2022,7 @@ impl QuarkDavFile {
                 })?;
             }
 
-            wait_until_visible().await;
+            wait_until_visible(&drive, &uploaded, old_fid.as_deref()).await;
             if chunk_count > 1 {
                 info!(bytes = upload_state.size, part_size = chunk_size, parts = chunk_count,
                     concurrency, peak_puts = ctx.stats.peak.load(Ordering::Relaxed), "buffer upload complete");
@@ -2109,11 +2103,12 @@ impl QuarkDavFile {
                 FsError::GeneralFailure
             })?;
 
+        self.file.fid = res.data.fid;
+        self.file.size = 0;
         if res.data.finish {
             // 秒传
             self.finish_task(&res.data.task_id, &res.data.obj_key).await;
-            wait_until_visible().await;
-            self.finish_cleanup().await;
+            self.finish_visible_upload(old_fid.as_deref()).await;
             return Ok(());
         }
 
@@ -2140,8 +2135,6 @@ impl QuarkDavFile {
             self.upload_state.mime_type = res.data.format_type;
         }
 
-        self.file.fid = res.data.fid.clone();
-
         self.upload_state.chunk_size = 0;
         let chunk_count = 1 ;
         self.upload_state.chunk_count = chunk_count;
@@ -2162,8 +2155,7 @@ impl QuarkDavFile {
         if res.data.finish {
             info!(file_name = %self.file.file_name, "instant upload: empty file hit at up_hash");
             self.finish_task(&self.upload_state.task_id, &self.upload_state.obj_key).await;
-            wait_until_visible().await;
-            self.finish_cleanup().await;
+            self.finish_visible_upload(old_fid.as_deref()).await;
             return Ok(());
         }
         self.upload_state.temp_file_path = temp_file_path(&self.file.file_name);
@@ -2191,8 +2183,7 @@ impl QuarkDavFile {
         drop(file);
 
         self.upload_chunk().await?;
-        wait_until_visible().await;
-        self.finish_cleanup().await;
+        self.finish_visible_upload(old_fid.as_deref()).await;
 
         Ok(())
     }

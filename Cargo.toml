@@ -70,6 +70,9 @@ percent-encoding = "2.3.2"
 signal-hook = {version = "0.3.18", features = ["default"]}
 signal-hook-tokio = { version = "0.3.1", features = ["futures-v0_3"] }
 
+[dev-dependencies]
+tokio = { version = "1.45.1", features = ["test-util"] }
+
 [profile.release]
 lto = "thin"
 
