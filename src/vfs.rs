@@ -11,8 +11,8 @@ use dashmap::DashMap;
 use dav_server::{
     davpath::DavPath,
     fs::{
-        DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsStream, OpenOptions,
-        ReadDirMeta,
+        DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsResult, FsStream,
+        OpenOptions, ReadDirMeta,
     },
 };
 use futures_util::future::{ready, FutureExt};
@@ -232,6 +232,15 @@ impl QuarkDriveFileSystem {
         self.upload_concurrency = concurrency;
         self
     }
+
+    /// 目录列表的新鲜窗口（秒）。0 = 每次读都向夸克重查。
+    ///
+    /// 见 cache.rs：外部（夸克 App / 网页 / 其它子账号）新增的文件不会经过本进程，
+    /// 只能靠读到时重查这一层目录来发现。
+    pub fn set_dir_revalidate_secs(&mut self, secs: u64) -> &mut Self {
+        self.dir_cache.set_revalidate_secs(secs);
+        self
+    }
     fn list_uploading_files(&self, parent_file_path: &str) -> Vec<QuarkFile> {
         self.uploading
             .get(parent_file_path)
@@ -417,6 +426,38 @@ impl QuarkDriveFileSystem {
     }
 }
 
+/// 目录的元数据：ETag 取目录内容的摘要，而不是夸克给目录自身的 `updated_at`。
+///
+/// 夸克在目录里增删文件时不改目录的 `updated_at`，而 dav-server 默认的 `etag()` 正是
+/// 拿 `modified()` 算的，于是目录 ETag 恒定不变。见 `metadata()` 里的说明。
+#[derive(Debug, Clone)]
+struct DirMeta {
+    inner: QuarkFile,
+    etag: String,
+}
+
+impl DavMetaData for DirMeta {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn modified(&self) -> FsResult<SystemTime> {
+        self.inner.modified()
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn created(&self) -> FsResult<SystemTime> {
+        self.inner.created()
+    }
+
+    fn etag(&self) -> Option<String> {
+        Some(self.etag.clone())
+    }
+}
+
 impl DavFileSystem for QuarkDriveFileSystem {
     fn open<'a>(
         &'a self,
@@ -576,25 +617,36 @@ impl DavFileSystem for QuarkDriveFileSystem {
         }
         debug!(path = %path.display(), "fs: metadata");
         async move {
-            // if root return
-            if path == self.root {
+            let file = if path == self.root {
                 debug!("fs: metadata for root");
-                let root_file = QuarkFile::new_root();
-                return Ok(Box::new(root_file) as Box<dyn DavMetaData>);
-            }
+                Some(QuarkFile::new_root())
+            } else {
+                // if not found in cache, get from uploading files: self.fs.uploading
+                let mut file = self.get_file(path.clone()).await.unwrap_or_else(|_| Option::None);
+                if file.is_none() {
+                    let parent_path = path.parent().ok_or(FsError::NotFound)?;
+                    // 其他文件的在途占位不能让本次 PUT 误判为覆盖写（204 / 412）。
+                    let name = path.file_name().ok_or(FsError::NotFound)?.to_string_lossy();
+                    file = self.list_uploading_files(parent_path.to_str().unwrap())
+                        .into_iter().find(|entry| entry.file_name == name);
 
-            // if not found in cache, get from uploading files: self.fs.uploading
-            let mut file = self.get_file(path.clone()).await.unwrap_or_else(|_| Option::None);
-            if file.is_none() {
-                let parent_path = path.parent().ok_or(FsError::NotFound)?;
-                // 其他文件的在途占位不能让本次 PUT 误判为覆盖写（204 / 412）。
-                let name = path.file_name().ok_or(FsError::NotFound)?.to_string_lossy();
-                file = self.list_uploading_files(parent_path.to_str().unwrap())
-                    .into_iter().find(|entry| entry.file_name == name);
-
+                };
+                file
             };
 
             let file = file.ok_or(FsError::NotFound)?;
+
+            // 目录的 ETag 必须跟着内容变。夸克给目录的 updated_at 只反映目录自身，
+            // 里面增删文件不会动它；dav-server 默认拿 modified() 算 ETag，于是目录 ETag
+            // 恒定不变，拿 ETag 当缓存键的客户端刷新多少次都判定「没变化」。
+            if file.dir {
+                if let Some(files) = self.dir_cache.get_or_insert(&path.to_string_lossy()).await {
+                    return Ok(Box::new(DirMeta {
+                        etag: crate::cache::listing_digest(&files),
+                        inner: file,
+                    }) as Box<dyn DavMetaData>);
+                }
+            }
 
             Ok(Box::new(file) as Box<dyn DavMetaData>)
         }
