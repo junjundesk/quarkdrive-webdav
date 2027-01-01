@@ -91,6 +91,12 @@ struct Opt {
     /// Directory entries cache expiration time in seconds
     #[arg(long, default_value = "600")]
     cache_ttl: u64,
+    /// 目录列表的新鲜窗口（秒）。距上次拉取超过这么久，下次读到时按 fid 向夸克重查这一层
+    /// 目录（只查这一层，不从根 DFS）；窗口内的请求仍吃缓存。
+    /// 夸克 App / 网页 / 其它子账号新增的文件不经过本进程，只能靠重查发现。
+    /// 0 = 每次读都重查；调大 = 更省 API 调用，但外部新增的文件更晚可见。
+    #[arg(long, env = "DIR_REVALIDATE_SECS", default_value = "5")]
+    dir_revalidate_secs: u64,
     /// 分块预取缓存的上限（MB）。见 prefetch.rs：播放器每隔十几秒换一条连接，
     /// 缓存配合单飞去重让新连接能命中上一条已经拉回（或在途）的块，实测把上游
     /// 放大比从 1.91× 压到 1.41×。
@@ -210,6 +216,7 @@ async fn main() -> anyhow::Result<()> {
     let factory = RuntimeFactory {
         cache_size: opt.cache_size,
         cache_ttl: opt.cache_ttl,
+        dir_revalidate_secs: opt.dir_revalidate_secs,
         no_trash: opt.no_trash,
         force_read_only: opt.read_only,
         upload_buffer_size: opt.upload_buffer_size,

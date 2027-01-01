@@ -150,6 +150,8 @@ impl QuarkDriveWebDav {
             Response::builder()
                 .status(200)
                 .header("Content-Type", "text/html; charset=utf-8")
+                // 目录列表随时会变（外部上传、其它子账号写入），别让中间代理或浏览器缓存它。
+                .header("Cache-Control", "no-store")
                 .body(Body::from(html))
                 .unwrap(),
         )
@@ -983,6 +985,18 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
 
             let config = DavConfig::new().principal(user.username.clone());
             let mut resp = user.handler.handle_with(config, req).await;
+
+            // 目录列表是随时会变的：夸克 App / 网页 / 其它子账号新增的文件不会经过本进程。
+            // PROPFIND 的响应体里没有可重验证的 ETag（目录 ETag 另见 vfs.rs 的 DirMeta），
+            // 中间代理（CDN、反代）一旦按 URL 缓存就会一直吐旧列表，只能显式禁掉。
+            if req_method.as_str() == "PROPFIND"
+                && !resp.headers().contains_key(hyper::header::CACHE_CONTROL)
+            {
+                resp.headers_mut().insert(
+                    hyper::header::CACHE_CONTROL,
+                    hyper::header::HeaderValue::from_static("no-store"),
+                );
+            }
 
             // RFC 3230: Add Digest header for GET 200 responses
             if req_method == Method::GET && resp.status() == hyper::StatusCode::OK {

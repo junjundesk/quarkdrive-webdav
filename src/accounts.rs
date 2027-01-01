@@ -112,6 +112,8 @@ fn gen_id(prefix: &str) -> String {
 pub struct RuntimeFactory {
     pub cache_size: u64,
     pub cache_ttl: u64,
+    /// 目录列表的新鲜窗口（秒）。见 cache.rs / vfs.rs 的 `set_dir_revalidate_secs`。
+    pub dir_revalidate_secs: u64,
     pub no_trash: bool,
     pub force_read_only: bool,
     pub upload_buffer_size: usize,
@@ -158,7 +160,8 @@ impl RuntimeFactory {
             .set_upload_wait_timeout(self.upload_wait_timeout)
             .set_upload_mode(self.upload_mode)
             .set_upload_concurrency(self.upload_concurrency)
-            .set_chunk_cache_bytes(self.chunk_cache_mb * 1024 * 1024);
+            .set_chunk_cache_bytes(self.chunk_cache_mb * 1024 * 1024)
+            .set_dir_revalidate_secs(self.dir_revalidate_secs);
         let mut builder = DavHandler::builder()
             .filesystem(Box::new(fs.clone()))
             .locksystem(MemLs::new())
@@ -550,6 +553,7 @@ mod tests {
         RuntimeFactory {
             cache_size: 100,
             cache_ttl: 60,
+            dir_revalidate_secs: 5,
             no_trash: false,
             force_read_only: false,
             upload_buffer_size: 1024,
